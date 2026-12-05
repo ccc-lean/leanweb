@@ -5,3 +5,7 @@ import LeanWeb.Web.Net
 import LeanWeb.Web.Http
 import LeanWeb.Web.WebSocket
 import LeanWeb.App
+import LeanWeb.Client.Url
+import LeanWeb.Client.Message
+import LeanWeb.Client.Client
+import LeanWeb.Client.Crawler

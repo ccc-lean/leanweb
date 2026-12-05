@@ -14,6 +14,15 @@ ws.onmessage = e => document.getElementById('log').textContent += 'echo: ' + e.d
 function send() { ws.send(document.getElementById('msg').value); }
 </script></body></html>"
 
+/-- 供爬蟲使用的頁面：互相連結，並含一個外部連結（爬蟲預設不應追蹤）。 -/
+def pageHtml (n : Nat) : String :=
+  s!"<html><head><title>page {n}</title></head><body><h1>page {n}</h1>
+<a href=\"/page/{n + 1}\">next</a>
+<a HREF='/page/{2 * n}'>double</a>
+<a href=\"/hello/x?y=1#frag\">hello</a>
+<a href=\"https://example.org/external\">external</a>
+</body></html>"
+
 /-- 中介層：記錄每個請求與狀態碼。 -/
 def logging : Middleware := fun next ctx => do
   let r ← next ctx
@@ -36,6 +45,10 @@ def app : App :=
   |>.use logging
   |>.get "/" (fun _ => pure (Response.html indexHtml))
   |>.get "/hello/:name" (fun c => pure (Response.text s!"hello, {(c.param? "name").getD "?"}!"))
+  |>.get "/page/:n" (fun c =>
+    let n := ((c.param? "n").bind String.toNat?).getD 1
+    if n > 500 then pure (Response.text "not found" 404)
+    else pure (Response.html (pageHtml n)))
   |>.get "/search" (fun c => pure (Response.text s!"q={(c.req.queryParam? "q").getD ""}"))
   |>.post "/echo" (fun c => pure (Response.bytes c.req.body "application/octet-stream"))
   |>.ws "/ws" (fun _ ws => echoLoop ws)

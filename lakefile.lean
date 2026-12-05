@@ -11,3 +11,9 @@ lean_exe demo where
 
 lean_exe cryptotest where
   root := `tests.CryptoTest
+
+lean_exe crawl where
+  root := `examples.Crawl
+
+lean_exe clienttest where
+  root := `tests.ClientTest

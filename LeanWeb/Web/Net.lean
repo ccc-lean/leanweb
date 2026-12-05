@@ -1,4 +1,4 @@
-import Std.Async.TCP
+import Std.Async
 import Std.Sync
 import LeanWeb.Util
 
@@ -35,25 +35,16 @@ def close (c : Conn) : IO Unit := do
   catch _ =>
     pure ()
 
-private def timeoutTag : String := "leanweb:idle-timeout"
-
-/-- 帶閒置逾時的讀取。逾時會關閉連線並回傳 none（與對方關閉的結果相同）。
-    讀取與計時器各在獨立執行緒上等待，取先完成者。 -/
+/-- 帶閒置逾時的讀取：讀取與計時器在同一個非同步 runtime 中競爭（Async.race），
+    輸掉的一方會被取消，不會留下阻塞中的執行緒。逾時或對方關閉皆回傳 none。 -/
 def recvTimeout (c : Conn) (ms : Nat) (max : Nat := 16384) : IO (Option ByteArray) := do
   if ms == 0 then
     return ← c.recv max
-  let reading ← IO.asTask (c.recv max) (prio := .dedicated)
-  let timer ← IO.asTask (IO.sleep ms.toUInt32) (prio := .dedicated)
-  let timeoutT : Task (Except IO.Error (Option ByteArray)) := timer.map fun r =>
-    match r with
-    | .ok _ => .error (IO.userError timeoutTag)
-    | .error e => .error e
-  match ← IO.waitAny [reading, timeoutT] with
-  | .ok v => return v
-  | .error e =>
-    if (e.toString.splitOn timeoutTag).length > 1 then
-      c.close
-    return none
+  let reading : Async (Option ByteArray) := c.sock.recv? max.toUInt64
+  let timer : Async (Option ByteArray) := do
+    sleep (Std.Time.Millisecond.Offset.ofInt (Int.ofNat ms))
+    pure none
+  (Async.race reading timer).block
 
 end Conn
 

@@ -66,6 +66,10 @@ def html (s : String) (status : Nat := 200) : Response :=
 def bytes (b : ByteArray) (contentType : String := "application/octet-stream") (status : Nat := 200) : Response :=
   { status := status, headers := #[("content-type", contentType)], body := b }
 
+/-- 查詢回應標頭（名稱不分大小寫）。 -/
+def header? (r : Response) (name : String) : Option String :=
+  (r.headers.find? (fun p => p.1 == name.toLower)).map (·.2)
+
 def withHeader (r : Response) (name value : String) : Response :=
   { r with headers := r.headers.push (name, value) }
 
