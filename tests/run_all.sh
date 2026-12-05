@@ -22,4 +22,12 @@ if command -v openssl >/dev/null 2>&1; then
   kill $PROXY 2>/dev/null || true
 fi
 kill $SERVER 2>/dev/null || true
+
+# 閒置逾時與連線上限需要不同的伺服器參數（HTTP 閒置 3s、最多 2 條、WebSocket 閒置 3s）
+LIMIT_PORT=18100
+lake exe demo $LIMIT_PORT 3000 2 3000 > /tmp/leanweb-limits.log 2>&1 &
+LIMIT_SERVER=$!
+sleep 4
+python3 tests/test_limits.py $LIMIT_PORT
+kill $LIMIT_SERVER 2>/dev/null || true
 echo "all leanweb tests finished"

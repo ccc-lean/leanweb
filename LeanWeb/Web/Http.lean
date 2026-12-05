@@ -52,6 +52,7 @@ def statusReason : Nat → String
   | 405 => "Method Not Allowed"
   | 413 => "Payload Too Large"
   | 500 => "Internal Server Error"
+  | 503 => "Service Unavailable"
   | _ => "Unknown"
 
 namespace Response

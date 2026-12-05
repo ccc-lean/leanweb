@@ -96,8 +96,8 @@ def findWS (app : App) (path : String) : Option (List (String × String) × WSHa
     | _ => none
 
 /-- 處理一條連線：HTTP keep-alive 迴圈，遇到 WebSocket 升級則切換協定。 -/
-def handleConn (app : App) (conn : Conn) : IO Unit := do
-  let s ← Stream.new conn
+def handleConn (app : App) (config : ServerConfig) (conn : Conn) : IO Unit := do
+  let s ← Stream.new conn config.idleTimeoutMs
   let mut keepGoing := true
   while keepGoing do
     let reqOpt ← try
@@ -112,7 +112,7 @@ def handleConn (app : App) (conn : Conn) : IO Unit := do
       if isWebSocketUpgrade req then
         match findWS app req.path, req.header? "sec-websocket-key" with
         | some (params, h), some key =>
-          let ws ← WSConn.handshake s key
+          let ws ← WSConn.handshake { s with idleMs := config.wsIdleTimeoutMs } key
           try
             h { req := req, params := params } ws
           catch e =>
@@ -128,7 +128,8 @@ def handleConn (app : App) (conn : Conn) : IO Unit := do
   conn.close
 
 /-- 在 `host:port` 上啟動伺服器。 -/
-def App.run (app : App) (port : UInt16) (host : Std.Net.IPv4Addr := Std.Net.IPv4Addr.ofParts 127 0 0 1) : IO Unit :=
-  serve port (handleConn app) host
+def App.run (app : App) (port : UInt16) (config : ServerConfig := {})
+    (host : Std.Net.IPv4Addr := Std.Net.IPv4Addr.ofParts 127 0 0 1) : IO Unit :=
+  serve port (handleConn app config) config host
 
 end LeanWeb

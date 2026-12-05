@@ -40,6 +40,12 @@ def app : App :=
   |>.post "/echo" (fun c => pure (Response.bytes c.req.body "application/octet-stream"))
   |>.ws "/ws" (fun _ ws => echoLoop ws)
 
+/-- 用法：demo [連接埠] [HTTP 閒置逾時 ms] [最大連線數] [WebSocket 閒置逾時 ms] -/
 def main (args : List String) : IO Unit := do
-  let port := ((args.headD "8080").toNat?.getD 8080).toUInt16
-  app.run port
+  let nat (i : Nat) (d : Nat) : Nat := ((args.getD i "").toNat?).getD d
+  let port := (nat 0 8080).toUInt16
+  let config : ServerConfig := {
+    idleTimeoutMs := nat 1 30000
+    maxConnections := nat 2 1024
+    wsIdleTimeoutMs := nat 3 300000 }
+  app.run port config
