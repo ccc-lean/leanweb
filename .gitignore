@@ -2,4 +2,6 @@
 .lake/
 node_modules/
 __pycache__/
+.venv/
 target/
+build/

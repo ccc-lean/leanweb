@@ -13,12 +13,38 @@
     count.textContent = String(list.children.length);
   }
 
-  // fetch：載入既有訊息
-  async function loadMessages() {
-    const res = await fetch('/api/messages');
-    const data = await res.json();
-    data.forEach(render);
+  // 游標分頁：目前最舊一則的 id（往前載入時作為 before 參數）
+  let nextBefore = null;
+  const more = document.getElementById('load-older');
+
+  // 插入到列表最前面（用於載入更早的留言）
+  function renderBefore(m) {
+    if (list.querySelector('[data-id="' + m.id + '"]')) return;
+    const li = document.createElement('li');
+    li.dataset.id = m.id;
+    li.textContent = m.author + ': ' + m.text;
+    list.insertBefore(li, list.firstChild);
+    count.textContent = String(list.children.length);
   }
+
+  // fetch：載入最新一頁（由舊到新顯示）
+  async function loadMessages() {
+    const res = await fetch('/api/messages?limit=50');
+    const page = await res.json();
+    page.items.forEach(render);
+    nextBefore = page.nextBefore;
+    more.hidden = !page.hasMore;
+  }
+
+  // fetch：載入更早的一頁
+  more.addEventListener('click', async function () {
+    const res = await fetch('/api/messages?limit=50&before=' + nextBefore);
+    const page = await res.json();
+    // items 由舊到新；逐一插到最前面時要從最新的開始，才能保持順序
+    page.items.slice().reverse().forEach(renderBefore);
+    nextBefore = page.nextBefore;
+    more.hidden = !page.hasMore;
+  });
 
   // WebSocket：即時推播，斷線後指數退避重連
   let ws = null;

@@ -25,6 +25,20 @@ private def hexVal (b : UInt8) : Option UInt8 :=
   else if b >= 97 && b <= 102 then some (b - 87)
   else none
 
+/-- 解析十六進位字串（不含 `0x` 前綴）；空字串或含非法字元時回傳 none。 -/
+def hexNat? (s : String) : Option Nat :=
+  if s.isEmpty then none
+  else s.toList.foldl (fun acc c =>
+    acc.bind fun n =>
+      if c.isDigit then some (n * 16 + (c.toNat - '0'.toNat))
+      else if 'a' ≤ c && c ≤ 'f' then some (n * 16 + (c.toNat - 'a'.toNat + 10))
+      else if 'A' ≤ c && c ≤ 'F' then some (n * 16 + (c.toNat - 'A'.toNat + 10))
+      else none) (some 0)
+
+/-- 把自然數轉為小寫十六進位字串。 -/
+def natToHex (n : Nat) : String :=
+  String.join ((Nat.toDigits 16 n).map Char.toString)
+
 /-- URL 解碼：`+` 轉為空白，`%XX` 轉為對應位元組；無效的 UTF-8 時保留原字串。 -/
 def urlDecode (s : String) : String := Id.run do
   let bs := s.toUTF8

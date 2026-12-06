@@ -44,6 +44,23 @@ def main : IO Unit :=
 
 示範程式的參數：`lake exe demo [連接埠] [HTTP 閒置 ms] [最大連線數] [WebSocket 閒置 ms]`。
 
+## v1.2 新增與變更
+
+- **請求端 chunked**：`Transfer-Encoding: chunked` 的主體會逐段解碼，支援 chunk extension 與 trailer。
+  非法 chunk size、缺少結尾、超過上限分別回 400 / 413；非 chunked 的 TE 回 501。
+- **靜態檔案 ETag / 304 / Range**：`App.static` 現在自動處理 `If-None-Match` 與單一 `Range`。
+- **串流回應與 SSE**：`Response.streaming` / `Response.sse`（見下方）。
+- **ADR**：`doc/adr/0001-http-parser.md` 記錄 `Std.Http` 解析器的評估結果（保留自製解析器）。
+
+## v1.1 新增與變更
+
+- **HTTP 解析的嚴格模式**：不合規的請求會得到對應的狀態碼（400、413、431、501、505），詳見 `CHANGELOG.md`。
+- **CORS**：`App.empty |>.cors #["https://app.example"]`，預檢自動回 204。
+- **請求總時限**：`ServerConfig.requestTimeoutMs`（預設 30 秒），從第一個位元組開始計時。
+- **優雅關閉**：SIGTERM / SIGINT 後排空既有連線，最多等 `shutdownTimeoutMs`（預設 10 秒）。
+- **WebSocket 輸出佇列**：每條連線有界佇列（`wsOutboxLimit`，預設 256），慢客戶端會被斷開。
+- **型別轉換**：`deriving ToJson, FromJson`，搭配 `Response.jsonOf` 與 `Request.bodyAs`。
+
 ## 靜態檔案
 
 ```lean
@@ -54,7 +71,29 @@ let app := App.empty |>.static "/static" "public"   -- /static/*path 對應到�
 - 目錄對應 `index.html`（例如 `/static/` 或 `/static/docs/`）。
 - 安全性：拒絕含 `..` 的路徑（403）、拒絕反斜線與 NUL；不存在的檔案回 404。
 - 萬用字元路由 `*name` 可擷取剩餘所有路徑段，例如 `/files/*path` 的 `path` 為 `a/b/c.txt`。
+- 條件請求與範圍：提供 `ETag`、`Accept-Ranges`；`If-None-Match` 命中回 304，
+  單一 `Range: bytes=` 回 206（越界截齊、無法滿足回 416）。
 - 目前只支援 `GET`（`HEAD` 會回 405）。
+
+## 串流回應與 SSE
+
+```lean
+-- 分段輸出（以 chunked 編碼送出，結束後關閉連線）
+|>.get "/stream" (fun _ => pure (Response.streaming fun w => do
+    w.write "hello ".toUTF8
+    w.write "world".toUTF8))
+
+-- Server-Sent Events：每個事件是 `data: ...\n\n`
+|>.get "/events" (fun _ => pure (Response.sse fun w => do
+    for i in [0:10] do
+      w.write s!"data: tick {i}\n\n".toUTF8
+      IO.sleep 1000))
+```
+
+- `ResponseWriter.write` 會立即把該段資料送出；`flush` 目前是 no-op（socket 寫入即生效），保留給之後的緩衝實作。
+- 串流回應固定使用 `connection: close`，由伺服器加上 `transfer-encoding: chunked`；
+  使用者提供的 `content-length` / `transfer-encoding` / `connection` 會被忽略。
+- 若處理器在串流中途拋出例外，連線會直接關閉，客戶端會看到不完整的主體。
 
 ## 表單與 JSON
 
@@ -172,17 +211,26 @@ let pages ← crawl seed (maxPages := 50) {} (sameHost := true) (delayMs := 200)
 sh tests/run_all.sh
 ```
 
-需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。腳本會依序執行：
+需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。
+
+GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **188 PASS / 0 FAIL**。腳本依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
 | `CryptoTest` | SHA-1 與 Base64 與 Python `hashlib`/`base64` 的結果逐一比對 | 全部一致 |
-| `test_http.py` | 路由、參數、404/405、1 MB POST、keep-alive pipelining、格式錯誤回 400、HTTP/1.0、URL 解碼 | 10/10 |
+| `test_http.py` | 路由、參數、404/405、1 MB POST、chunked 請求回聲、keep-alive pipelining、格式錯誤回 400、HTTP/1.0、URL 解碼 | 11/11 |
+| `test_http_parser.py` | 原始位元組的安全案例：走私、標頭格式、請求行、chunked（合法/非法/上限） | 33/33 |
+| `test_static.py` | 靜態檔案 ETag/304、Range/206/416、1 MiB 大檔與邊界 | 23/23 |
+| `test_streaming.py` | chunked 串流輸出、SSE 事件內容與逐段抵達、curl 交叉驗證 | 8/8 |
 | `test_ws.py` | 握手（由 `websockets` 驗證 Accept 值）、文字/二進位回顯、126 與 127 長度訊框（200 KB）、50 則依序訊息、ping/pong、關閉、20 個並行連線、未知路徑拒絕 | 9/9 |
 | `test_tls.py` | 原生 TLS：以真正的 CA 驗證的 HTTPS、WSS 10 則訊息、300KB 的 HTTPS POST、未信任的憑證被拒絕 | 4/4 |
 | `ClientTest` | 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取、萬用字元路由、路徑安全、MIME、表單解析），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 27/27 |
 | `test_webapp.py` | 留言板：靜態檔案與 MIME、404、路徑穿越防護、REST 的 201/422、表單 303、WebSocket hello、REST 寫入的廣播、WebSocket 聊天、客戶端計數 | 18/18 |
 | `e2e_browser.py` | 無頭 Chromium（Playwright）：WebSocket 連線狀態、fetch 送出後即時推播、HTML 表單 PRG、第二個分頁載入既有訊息、雙分頁即時聊天、無 JavaScript 錯誤 | 8/8 |
+| `test_slow_client.py` | 快客戶端收完 15000 則廣播，慢客戶端因輸出佇列滿被斷開 | 3/3 |
+| `test_cors.py` | CORS 白名單、預檢 204、不允許的來源 403 與不回 ACAO | 6/6 |
+| `test_pagination.py` | 游標分頁走完 210 則、不重複不遺漏、上限截斷與參數驗證 | 11/11 |
+| `test_lifecycle.py` | 慢速請求被總時限關閉、SIGTERM 排空、排空期間新連線回 503、程序以 0 退出 | 6/6 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
 
@@ -203,7 +251,9 @@ TLS 由 Rust 的 rustls 處理，Lean 只負責網路 I/O。設計採用 sans-IO
 
 ## 關於 `Std.Http`
 
-4.36 的標準函式庫有 `Std.Http`，但它的伺服器 API（`Std.Http.Server.serve`）只提供「請求 → 回應」的處理器，**沒有 WebSocket 升級的機制，也無法在處理器中取得底層 socket**。因此 HTTP 解析與 WebSocket 都由 leanweb 自行實作，傳輸層則使用 `Std.Async.TCP`。若之後 `Std.Http` 支援協定升級，可以把 HTTP 解析換成它。
+4.36 的標準函式庫有 `Std.Http`，但它的伺服器 API（`Std.Http.Server.serve`）只提供「請求 → 回應」的處理器，**沒有 WebSocket 升級的機制，也無法在處理器中取得底層 socket**。因此 HTTP 解析與 WebSocket 都由 leanweb 自行實作，傳輸層則使用 `Std.Async.TCP`。
+
+v1.2 另外評估了 `Std.Http.Protocol.H1` 的解析器（Parsec + `Reader` 狀態機）。結論是**暫時保留自製解析器**：`Std.Http` 仍是未穩定的 API，`Reader` 需要額外一層 IO 狀態機才能接上現有的逾時/總時限串流，且方法列舉與標頭字元規則與 leanweb 的寬容度不同。完整比較與後續條件見 `doc/adr/0001-http-parser.md`。
 
 ## 目前的限制
 

@@ -50,11 +50,19 @@ def keepAlive (r : Request) : Bool :=
 
 end Request
 
+/-- 串流回應的寫入器。每次 `write` 立即送出一段資料。 -/
+structure ResponseWriter where
+  write : ByteArray → IO Unit
+  /-- 重新整理輸出（目前 socket 送出即生效，保留給之後的緩衝實作）。 -/
+  flush : IO Unit := pure ()
+
 /-- HTTP 回應。 -/
 structure Response where
   status : Nat := 200
   headers : Array (String × String) := #[]
   body : ByteArray := ByteArray.empty
+  /-- 逐段產生的串流回應；設定時忽略 `body`，並以 chunked 傳輸編碼送出。 -/
+  stream : Option (ResponseWriter → IO Unit) := none
 
 def statusReason : Nat → String
   | 101 => "Switching Protocols"
@@ -72,7 +80,10 @@ def statusReason : Nat → String
   | 422 => "Unprocessable Entity"
   | 405 => "Method Not Allowed"
   | 413 => "Payload Too Large"
+  | 431 => "Request Header Fields Too Large"
   | 500 => "Internal Server Error"
+  | 501 => "Not Implemented"
+  | 505 => "HTTP Version Not Supported"
   | 503 => "Service Unavailable"
   | _ => "Unknown"
 
@@ -109,23 +120,168 @@ def serialize (r : Response) (keepAlive : Bool) : ByteArray :=
 
 end Response
 
-/-- 解析請求行與標頭（不含結尾的空行）。 -/
-def parseRequestHead (head : String) : Except String (String × String × String × Array (String × String)) :=
-  match head.splitOn "\r\n" with
-  | [] => .error "empty request"
-  | line :: hdrLines =>
-    match (line.splitOn " ").filter (!·.isEmpty) with
-    | [method, target, version] =>
-      let headers := hdrLines.foldl (init := #[]) fun acc l =>
-        match l.splitOn ":" with
-        | [] => acc
-        | k :: vs =>
-          if k.isEmpty then acc
-          else acc.push (trimStr k |>.toLower, trimStr (":".intercalate vs))
-      .ok (method, target, version, headers)
-    | _ => .error "malformed request line"
+/-- 建立串流回應（由 `produce` 逐段寫出；以 chunked 傳輸編碼送出）。 -/
+def Response.streaming (produce : ResponseWriter → IO Unit) (status : Nat := 200)
+    (headers : Array (String × String) := #[]) : Response :=
+  { status := status, headers := headers, stream := some produce }
 
-/-- 從串流讀取一個 HTTP 請求。連線乾淨關閉時回傳 none；格式錯誤時拋出例外。 -/
+/-- Server-Sent Events（SSE）回應：每個事件以 `data: ...\n\n` 寫出。 -/
+def Response.sse (produce : ResponseWriter → IO Unit) : Response :=
+  Response.streaming produce 200
+    #[("content-type", "text/event-stream; charset=utf-8"),
+      ("cache-control", "no-cache"),
+      ("x-accel-buffering", "no")]
+
+/-- 串流回應由伺服器自行決定框架，移除使用者可能誤加的三個標頭。 -/
+private def streamSafeHeaders (hs : Array (String × String)) : Array (String × String) :=
+  hs.filter fun (k, _) =>
+    let n := k.toLower
+    n != "content-length" && n != "transfer-encoding" && n != "connection"
+
+/-- 送出回應。固定長度主體走 `serialize`；串流主體以 chunked 編碼逐段送出，
+    結束後送出最後的零長度 chunk（連線隨後關閉）。 -/
+def sendResponse (c : Conn) (resp : Response) (keepAlive : Bool) : IO Unit := do
+  match resp.stream with
+  | none => c.send (resp.serialize keepAlive)
+  | some produce =>
+    let head := s!"HTTP/1.1 {resp.status} {statusReason resp.status}\r\n" ++
+      String.join (streamSafeHeaders resp.headers |>.toList.map fun (k, v) => s!"{k}: {v}\r\n") ++
+      "transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+    c.send head.toUTF8
+    let w : ResponseWriter := {
+      write := fun b => do
+        if !b.isEmpty then
+          c.send ((natToHex b.size ++ "\r\n").toUTF8 ++ b ++ "\r\n".toUTF8)
+      flush := pure () }
+    produce w
+    c.send "0\r\n\r\n".toUTF8
+
+/-- RFC 9110 的 token 字元（用於請求方法與標頭名稱）。 -/
+def isTchar (c : Char) : Bool :=
+  c.isAlphanum || "!#$%&'*+-.^_`|~".toList.contains c
+
+def isToken (s : String) : Bool := !s.isEmpty && s.toList.all isTchar
+
+/-- 標頭值不得含控制字元（HTAB 除外）。 -/
+def hasControlChar (s : String) : Bool :=
+  s.toList.any fun c => (c.toNat < 32 && c != '\t') || c.toNat == 127
+
+/-- 單一請求允許的最大標頭數。 -/
+def maxHeaderCount : Nat := 100
+
+/-- 嚴格解析請求行與標頭（不含結尾的空行）。
+    錯誤訊息以三位數狀態碼開頭（例如 "400 ..."），由伺服器用來回應對應的狀態碼。 -/
+def parseRequestHead (head : String) : Except String (String × String × String × Array (String × String)) := do
+  -- 不接受裸的 LF（沒有 CR 的 \n）：與其他實作對請求邊界的理解不一致時是走私攻擊的來源
+  let arr := head.toList.toArray
+  for i in [0:arr.size] do
+    if arr[i]! == '\n' && (i == 0 || arr[i - 1]! != '\r') then
+      throw "400 bare LF in request head"
+  match head.splitOn "\r\n" with
+  | [] => throw "400 empty request"
+  | line :: hdrLines =>
+    let (method, target, version) ←
+      match (line.splitOn " ") with
+      | [m, t, v] =>
+        if !isToken m then throw "400 invalid method"
+        if !t.startsWith "/" then throw "400 request target must be origin-form"
+        if v == "HTTP/1.1" || v == "HTTP/1.0" then pure (m, t, v)
+        else if v.startsWith "HTTP/" then throw "505 HTTP version not supported"
+        else throw "400 malformed request line"
+      | _ => throw "400 malformed request line"
+    if hdrLines.length > maxHeaderCount then throw "431 too many header fields"
+    let mut headers : Array (String × String) := #[]
+    for l in hdrLines do
+      if l.startsWith " " || l.startsWith "\t" then throw "400 obsolete line folding is not allowed"
+      match l.splitOn ":" with
+      | k :: vs =>
+        if vs.isEmpty then throw "400 header line without colon"
+        if !isToken k then throw "400 invalid header name"
+        let v := trimStr (":".intercalate vs)
+        if hasControlChar v then throw "400 control character in header value"
+        headers := headers.push (k.toLower, v)
+      | [] => throw "400 invalid header line"
+    return (method, target, version, headers)
+
+/-- 請求主體的框架方式（RFC 9112 §6）。 -/
+inductive BodyFraming where
+  | empty
+  | fixed (length : Nat)
+  | chunked
+
+/-- 請求的框架（framing）與必要標頭檢查。 -/
+def checkFraming (req : Request) (maxBody : Nat) : IO BodyFraming := do
+  let cls := req.headers.filter (·.1 == "content-length")
+  let tes := req.headers.filter (·.1 == "transfer-encoding")
+  let hosts := req.headers.filter (·.1 == "host")
+  if req.version == "HTTP/1.1" && hosts.size != 1 then
+    throw (IO.userError "400 HTTP/1.1 requires exactly one Host header")
+  -- CL 與 TE 同時存在是 request smuggling 的典型來源，直接拒絕
+  if !tes.isEmpty then
+    if !cls.isEmpty then
+      throw (IO.userError "400 both Content-Length and Transfer-Encoding are present")
+    if tes.size != 1 then
+      throw (IO.userError "400 multiple Transfer-Encoding headers")
+    let te := trimStr tes[0]!.2 |>.toLower
+    if te != "chunked" then
+      throw (IO.userError s!"501 unsupported Transfer-Encoding '{te}'")
+    -- HTTP/1.0 沒有 chunked（RFC 9112 §6.1）
+    if req.version == "HTTP/1.0" then
+      throw (IO.userError "400 chunked Transfer-Encoding is not valid in HTTP/1.0")
+    return .chunked
+  for h in cls do
+    if h.2.isEmpty || !h.2.toList.all Char.isDigit then
+      throw (IO.userError "400 invalid Content-Length")
+  if cls.any (fun h => h.2 != (cls[0]!).2) then
+    throw (IO.userError "400 conflicting Content-Length values")
+  let len := match cls[0]? with
+    | some h => h.2.toNat?.getD 0
+    | none => 0
+  if len > maxBody then throw (IO.userError "413 payload too large")
+  if len == 0 then return .empty else return .fixed len
+
+/-- 解析 chunk-size 行（`hex [; extension]`）。 -/
+private def parseChunkSize (line : String) : Except String Nat :=
+  let sizePart := trimStr ((line.splitOn ";").headD "")
+  match hexNat? sizePart with
+  | some n => .ok n
+  | none => .error s!"400 invalid chunk size '{trimStr line}'"
+
+/-- 讀取 chunked 主體結尾的 trailer 區段，直到空行。 -/
+private partial def readTrailers (s : Stream) (count : Nat := 0) : IO Unit := do
+  if count > 100 then throw (IO.userError "431 too many trailer fields")
+  let some line ← s.readUntil "\r\n".toUTF8 8192
+    | throw (IO.userError "400 unexpected end of stream in chunked trailer")
+  if line.isEmpty then return
+  readTrailers s (count + 1)
+
+/-- 逐段解碼 chunked 請求主體（RFC 9112 §7.1）。 -/
+private partial def readChunkedBody (s : Stream) (maxBody : Nat) : IO ByteArray := do
+  let mut body := ByteArray.empty
+  let mut total := 0
+  repeat
+    let some sizeLineBytes ← s.readUntil "\r\n".toUTF8 8192
+      | throw (IO.userError "400 malformed chunked body: missing chunk size line")
+    let sizeLine := (String.fromUTF8? sizeLineBytes).getD ""
+    let size ← match parseChunkSize sizeLine with
+      | .ok n => pure n
+      | .error e => throw (IO.userError e)
+    if size == 0 then
+      readTrailers s
+      return body
+    if total + size > maxBody then
+      throw (IO.userError "413 chunked body exceeds the size limit")
+    let some data ← s.readExact size
+      | throw (IO.userError "400 unexpected end of stream in chunk data")
+    let some crlf ← s.readExact 2
+      | throw (IO.userError "400 unexpected end of stream after chunk data")
+    if crlf != "\r\n".toUTF8 then
+      throw (IO.userError "400 missing CRLF after chunk data")
+    body := body ++ data
+    total := total + size
+  return body
+
+/-- 從串流讀取一個 HTTP 請求。連線乾淨關閉時回傳 none；格式錯誤時拋出以狀態碼開頭的例外。 -/
 def readRequest (s : Stream) (maxHead : Nat := 65536) (maxBody : Nat := 10 * 1024 * 1024) :
     IO (Option Request) := do
   match ← s.readUntil "\r\n\r\n".toUTF8 maxHead with
@@ -142,11 +298,14 @@ def readRequest (s : Stream) (maxHead : Nat := 65536) (maxBody : Nat := 10 * 102
         | [] => (target, "")
       let req : Request := { method := method, path := path, query := query,
                              version := version, headers := headers, body := ByteArray.empty }
-      let len := (req.header? "content-length").bind String.toNat? |>.getD 0
-      if len > maxBody then throw (IO.userError "payload too large")
-      if len == 0 then return some req
-      match ← s.readExact len with
-      | none => throw (IO.userError "unexpected end of stream in body")
-      | some body => return some { req with body := body }
+      match ← checkFraming req maxBody with
+      | .empty => return some req
+      | .fixed len =>
+        match ← s.readExact len with
+        | none => throw (IO.userError "400 unexpected end of stream in body")
+        | some body => return some { req with body := body }
+      | .chunked =>
+        let body ← readChunkedBody s maxBody
+        return some { req with body := body }
 
 end LeanWeb

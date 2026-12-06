@@ -32,8 +32,23 @@ with sync_playwright() as p:
         pg.on("pageerror", lambda e: errors.append(str(e)))
         pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
 
+    # 先用 REST 建立 60 則留言，讓列表超過一頁（50 則），以測試「載入更早的留言」
+    import json as _json
+    import urllib.request as _ur
+    for i in range(60):
+        req = _ur.Request(BASE + "api/messages", data=_json.dumps({"author": "bulk", "text": f"old{i}"}).encode(),
+                          headers={"content-type": "application/json"}, method="POST")
+        _ur.urlopen(req, timeout=5).read()
+
     page1.goto(BASE)
     page1.wait_for_selector("#ws-status.ok", timeout=10000)
+    page1.wait_for_selector("#messages li", timeout=5000)
+    check("first page shows 50 messages and the load-older button",
+          len(list_texts(page1)) == 50 and page1.is_visible("#load-older"), str(len(list_texts(page1))))
+    page1.click("#load-older")
+    page1.wait_for_function("document.querySelectorAll('#messages li').length > 50", timeout=5000)
+    check("load-older prepends the remaining older messages",
+          "bulk: old0" in list_texts(page1) and list_texts(page1)[0] == "bulk: old0")
     check("websocket connected (status badge)", page1.inner_text("#ws-status") == "已連線")
 
     # 1. fetch 送出 -> 伺服器廣播 -> 頁面即時出現（驗證 fetch + WebSocket 推播）

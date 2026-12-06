@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <signal.h>
 
 uint64_t leantls_client_new(const char* host, const char* ca, char* err, size_t errlen);
 uint64_t leantls_server_new(const char* cert, const char* key, char* err, size_t errlen);
@@ -82,4 +83,20 @@ LEAN_EXPORT lean_obj_res leanweb_tls_plain(uint64_t h, lean_obj_arg w) {
 LEAN_EXPORT lean_obj_res leanweb_tls_state(uint64_t h, lean_obj_arg w) {
   (void)w;
   return lean_io_result_mk_ok(lean_box_uint32(leantls_state(h)));
+}
+
+/* 優雅關閉：SIGTERM / SIGINT 只設定旗標，由 Lean 端的 accept 迴圈輪詢。 */
+static volatile sig_atomic_t leanweb_stop_flag = 0;
+static void leanweb_on_stop(int sig) { (void)sig; leanweb_stop_flag = 1; }
+
+LEAN_EXPORT lean_obj_res leanweb_install_stop_handler(lean_obj_arg w) {
+  (void)w;
+  signal(SIGTERM, leanweb_on_stop);
+  signal(SIGINT, leanweb_on_stop);
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanweb_stop_requested(lean_obj_arg w) {
+  (void)w;
+  return lean_io_result_mk_ok(lean_box(leanweb_stop_flag != 0));
 }

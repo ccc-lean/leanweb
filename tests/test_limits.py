@@ -33,6 +33,9 @@ def wait_closed(s, limit):
                 return time.time() - start
     except socket.timeout:
         pass
+    except ConnectionResetError:
+        # macOS 有時以 RST 結束（伺服器送出 503 後立即關閉），視同已關閉
+        return time.time() - start
     return None
 
 
@@ -61,7 +64,7 @@ try:
         if not chunk:
             break
         data += chunk
-except socket.timeout:
+except (socket.timeout, ConnectionResetError):
     pass
 s.close()
 check("keep-alive requests within timeout succeed", data.count(b"HTTP/1.1 200") == 2)
@@ -71,7 +74,7 @@ c1 = connect()
 c2 = connect()
 time.sleep(0.3)
 c3 = connect()
-c3.sendall(b"GET /hello/x HTTP/1.1\r\n\r\n")
+c3.sendall(b"GET /hello/x HTTP/1.1\r\nHost: x\r\n\r\n")
 resp = b""
 try:
     while True:
@@ -79,7 +82,7 @@ try:
         if not chunk:
             break
         resp += chunk
-except socket.timeout:
+except (socket.timeout, ConnectionResetError):
     pass
 c3.close()
 check("third connection gets 503 when at limit", resp.startswith(b"HTTP/1.1 503"), resp[:30])
@@ -88,7 +91,7 @@ check("third connection gets 503 when at limit", resp.startswith(b"HTTP/1.1 503"
 c1.close()
 time.sleep(0.5)
 c4 = connect()
-c4.sendall(b"GET /hello/after HTTP/1.1\r\nConnection: close\r\n\r\n")
+c4.sendall(b"GET /hello/after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
 resp = recv_all = b""
 try:
     while True:
@@ -96,7 +99,7 @@ try:
         if not chunk:
             break
         resp += chunk
-except socket.timeout:
+except (socket.timeout, ConnectionResetError):
     pass
 c4.close()
 check("connection accepted again after a slot is freed", resp.startswith(b"HTTP/1.1 200") and b"hello, after!" in resp)

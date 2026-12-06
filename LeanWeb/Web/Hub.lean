@@ -30,7 +30,7 @@ def size (h : Hub) : IO Nat :=
   h.state.atomically do
     return (← get).2.size
 
-/-- 把文字訊息送給所有連線；寫入失敗的連線會被移除。 -/
+/-- 把文字訊息送給所有連線（非阻塞：只放入各連線的輸出佇列）；佇列滿的慢客戶端會被斷開並移除。 -/
 def broadcast (h : Hub) (msg : String) : IO Unit :=
   h.state.atomically do
     let (next, cs) ← get
@@ -40,7 +40,8 @@ def broadcast (h : Hub) (msg : String) : IO Unit :=
         ws.sendText msg
         alive := alive.push (id, ws)
       catch _ =>
-        pure ()
+        -- 寫入失敗或佇列已滿（慢客戶端）：關閉其佇列並移出清單
+        ws.outbox.close
     set (next, alive)
 
 end Hub

@@ -3,24 +3,61 @@ import Lean.Data.Json
 
 /-! 完整的 Web 應用範例：留言板。
     - 靜態前端：`/`、`/static/*`（HTML、CSS、JS）
-    - REST（fetch）：`GET/POST /api/messages`（JSON）
+    - REST（fetch）：`GET/POST /api/messages`（JSON）；列表支援游標分頁
     - HTML 表單：`POST /guestbook`（application/x-www-form-urlencoded，成功後 303 重新導向）
     - WebSocket：`/ws`，連線後收到 hello，任何新訊息都會即時推播給所有客戶端
     - 健康檢查：`GET /api/health` -/
 
 open LeanWeb Lean
 
+/-- 留言（回應用）。`deriving ToJson` 自動產生 JSON 編碼。 -/
 structure Message where
   id : Nat
   author : String
   text : String
+  deriving ToJson
 
-def Message.toJson (m : Message) : Json :=
-  Json.mkObj [("id", Lean.toJson m.id), ("author", Lean.toJson m.author), ("text", Lean.toJson m.text)]
+/-- 新增留言的請求主體。`deriving FromJson` 自動解析 JSON；缺少欄位或型別錯誤會回 422。 -/
+structure NewMessage where
+  author : String
+  text : String
+  deriving FromJson
+
+/-- 留言儲存的抽象介面。之後換成資料庫時，只需實作這三個函式，路由與 WebSocket 不必改動。 -/
+structure MessageStore where
+  /-- 新增一則留言（回傳含 id 的留言）。 -/
+  add : String → String → IO Message
+  /-- 游標分頁：取 id 小於 `before`（若有）的最新 `limit` 則，依由舊到新排列；
+      第二個回傳值表示是否還有更舊的留言。 -/
+  page : Nat → Option Nat → IO (Array Message × Bool)
+  /-- 留言總數。 -/
+  count : IO Nat
+
+namespace MessageStore
+
+/-- 記憶體實作（重新啟動後資料會消失）。 -/
+def inMemory : IO MessageStore := do
+  let msgs ← IO.mkRef (#[] : Array Message)
+  let nextId ← IO.mkRef 1
+  return {
+    add := fun author text => do
+      let id ← nextId.modifyGet fun n => (n, n + 1)
+      let m : Message := { id := id, author := author, text := text }
+      msgs.modify (·.push m)
+      return m
+    page := fun limit before => do
+      let ms ← msgs.get
+      let eligible := match before with
+        | some b => ms.filter (fun (m : Message) => m.id < b)
+        | none => ms
+      let start := if eligible.size > limit then eligible.size - limit else 0
+      return (eligible.extract start eligible.size, start > 0)
+    count := do return (← msgs.get).size }
+
+end MessageStore
 
 structure Store where
-  msgs : IO.Ref (Array Message)
-  nextId : IO.Ref Nat
+  store : MessageStore
   hub : Hub
 
 /-- 驗證作者與內容（去除首尾空白後不得為空，且有長度上限）。 -/
@@ -35,17 +72,33 @@ def validate (author text : String) : Except String (String × String) := do
 
 /-- 新增一則訊息，並推播給所有 WebSocket 客戶端。 -/
 def addMessage (st : Store) (author text : String) : IO Message := do
-  let id ← st.nextId.modifyGet fun n => (n, n + 1)
-  let m : Message := { id := id, author := author, text := text }
-  st.msgs.modify (·.push m)
-  let event := Json.mkObj [("type", toJson "message"), ("message", m.toJson)]
+  let m ← st.store.add author text
+  let event := Json.mkObj [("type", toJson "message"), ("message", toJson m)]
   st.hub.broadcast (Json.compress event)
   return m
 
 def parseNewMessage (j : Json) : Except String (String × String) := do
-  let author ← j.getObjValAs? String "author"
-  let text ← j.getObjValAs? String "text"
-  validate author text
+  let nm ← fromJson? (α := NewMessage) j
+  validate nm.author nm.text
+
+/-- `limit` 參數：預設 50，範圍 1 到 200（超過上限會被截為 200）。 -/
+def parseLimit (raw : Option String) : Except String Nat :=
+  match raw with
+  | none => .ok 50
+  | some s =>
+    match s.toNat? with
+    | some 0 => .error "limit must be at least 1"
+    | some n => .ok (min n 200)
+    | none => .error "limit must be a number"
+
+/-- `before` 參數：留言 id 游標，可省略。 -/
+def parseBefore (raw : Option String) : Except String (Option Nat) :=
+  match raw with
+  | none => .ok none
+  | some s =>
+    match s.toNat? with
+    | some n => .ok (some n)
+    | none => .error "before must be a number"
 
 def logging : Middleware := fun next ctx => do
   let r ← next ctx
@@ -68,20 +121,30 @@ partial def chatLoop (st : Store) (ws : WSConn) : IO Unit := do
 def mkApp (st : Store) (publicDir : String) : App :=
   App.empty
   |>.use logging
-  |>.get "/" (fun _ => serveFile (System.FilePath.mk publicDir) "index.html")
+  |>.get "/" (fun c => serveFileConditional (System.FilePath.mk publicDir) c.req "index.html")
   |>.static "/static" publicDir
   |>.get "/api/health" (fun _ => do
       let n ← st.hub.size
       return Response.json (Json.mkObj [("ok", Lean.toJson true), ("clients", Lean.toJson n)]))
-  |>.get "/api/messages" (fun _ => do
-      let ms ← st.msgs.get
-      return Response.json (Json.arr (ms.map Message.toJson)))
+  |>.cors #["http://localhost:3000"]   -- CORS 白名單：前端在另一個來源（例如開發伺服器）時可呼叫 API
+  |>.get "/api/messages" (fun c => do
+      match parseLimit (c.req.queryParam? "limit"), parseBefore (c.req.queryParam? "before") with
+      | .ok limit, .ok before =>
+        let (items, hasMore) ← st.store.page limit before
+        -- 下一頁的游標：本頁最舊的留言 id（items 由舊到新，第一筆最舊）
+        let nextBefore : Option Nat := if hasMore then items[0]?.map (·.id) else none
+        return Response.jsonOf (Json.mkObj [
+          ("items", Lean.toJson items),
+          ("hasMore", Lean.toJson hasMore),
+          ("nextBefore", Lean.toJson nextBefore)])
+      | .error e, _ | _, .error e =>
+        return Response.json (Json.mkObj [("error", Lean.toJson e)]) 422)
   |>.post "/api/messages" (fun c => do
-      match c.req.json? >>= parseNewMessage with
+      match c.req.bodyAs NewMessage >>= fun nm => validate nm.author nm.text with
       | .error e => return Response.json (Json.mkObj [("error", Lean.toJson e)]) 422
       | .ok (a, t) =>
         let m ← addMessage st a t
-        return Response.json (Json.mkObj [("id", Lean.toJson m.id)]) 201)
+        return Response.jsonOf (Json.mkObj [("id", Lean.toJson m.id)]) 201)
   |>.post "/guestbook" (fun c => do
       match validate ((c.req.formParam? "author").getD "") ((c.req.formParam? "text").getD "") with
       | .error e => return Response.html s!"<p>{e}</p><p><a href=\"/#guestbook\">返回</a></p>" 422
@@ -91,7 +154,7 @@ def mkApp (st : Store) (publicDir : String) : App :=
   |>.ws "/ws" (fun _ ws => do
       let id ← st.hub.join ws
       let n ← st.hub.size
-      let count := (← st.msgs.get).size
+      let count ← st.store.count
       ws.sendText (Json.compress (Json.mkObj [("type", Lean.toJson "hello"), ("clients", Lean.toJson n), ("count", Lean.toJson count)]))
       try
         chatLoop st ws
@@ -103,8 +166,7 @@ def main (args : List String) : IO Unit := do
   let port := ((args.headD "8080").toNat?.getD 8080).toUInt16
   let publicDir := args.getD 1 "examples/webapp/public"
   let st : Store := {
-    msgs := ← IO.mkRef #[]
-    nextId := ← IO.mkRef 1
+    store := ← MessageStore.inMemory
     hub := ← Hub.new }
   let config : ServerConfig := { tlsCertFile := args.getD 2 "", tlsKeyFile := args.getD 3 "" }
   (mkApp st publicDir).run port config

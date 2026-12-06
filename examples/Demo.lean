@@ -50,6 +50,15 @@ def app : App :=
     if n > 500 then pure (Response.text "not found" 404)
     else pure (Response.html (pageHtml n)))
   |>.get "/search" (fun c => pure (Response.text s!"q={(c.req.queryParam? "q").getD ""}"))
+  |>.get "/stream" (fun _ => pure (Response.streaming fun w => do
+    for part in ["alpha", "beta", "gamma"] do
+      w.write part.toUTF8
+      IO.sleep 50))
+  |>.get "/sse" (fun _ => pure (Response.sse fun w => do
+    for i in [0:5] do
+      w.write s!"data: tick {i}\n\n".toUTF8
+      IO.sleep 100
+    w.write "event: done\ndata: bye\n\n".toUTF8))
   |>.post "/echo" (fun c => pure (Response.bytes c.req.body "application/octet-stream"))
   |>.ws "/ws" (fun _ ws => echoLoop ws)
 
@@ -58,10 +67,16 @@ def app : App :=
 def main (args : List String) : IO Unit := do
   let nat (i : Nat) (d : Nat) : Nat := ((args.getD i "").toNat?).getD d
   let port := (nat 0 8080).toUInt16
+  let envNat (name : String) (d : Nat) : IO Nat := do
+    return ((← IO.getEnv name).bind String.toNat?).getD d
   let config : ServerConfig := {
     idleTimeoutMs := nat 1 30000
     maxConnections := nat 2 1024
     wsIdleTimeoutMs := nat 3 300000
     tlsCertFile := args.getD 4 ""
-    tlsKeyFile := args.getD 5 "" }
+    tlsKeyFile := args.getD 5 ""
+    requestTimeoutMs := ← envNat "LEANWEB_REQUEST_TIMEOUT_MS" 30000
+    shutdownTimeoutMs := ← envNat "LEANWEB_SHUTDOWN_TIMEOUT_MS" 10000 }
   app.run port config
+  -- 排空完成（或逾時）後強制結束，避免仍在阻塞的背景執行緒拖住程序
+  IO.Process.exit 0

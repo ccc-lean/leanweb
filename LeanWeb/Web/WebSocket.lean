@@ -1,6 +1,7 @@
 import LeanWeb.Web.Http
 import LeanWeb.Crypto.SHA1
 import LeanWeb.Crypto.Base64
+import LeanWeb.Web.Outbox
 
 namespace LeanWeb
 
@@ -79,11 +80,16 @@ def encodeFrame (opcode : UInt8) (payload : ByteArray) : ByteArray :=
 /-- WebSocket 連線。 -/
 structure WSConn where
   stream : Stream
+  /-- 輸出佇列：所有寫入都先進佇列，由 writer 執行緒送出。 -/
+  outbox : Outbox
 
 namespace WSConn
 
-def sendFrame (ws : WSConn) (opcode : UInt8) (payload : ByteArray) : IO Unit :=
-  ws.stream.conn.send (encodeFrame opcode payload)
+/-- 把訊框加入輸出佇列（不阻塞）。佇列已滿時拋出例外，呼叫端應視為慢客戶端。 -/
+def sendFrame (ws : WSConn) (opcode : UInt8) (payload : ByteArray) : IO Unit := do
+  let ok ← ws.outbox.push (encodeFrame opcode payload)
+  unless ok do
+    throw (IO.userError "websocket outbox full (slow consumer)")
 
 def sendText (ws : WSConn) (s : String) : IO Unit := ws.sendFrame 1 s.toUTF8
 def sendBinary (ws : WSConn) (b : ByteArray) : IO Unit := ws.sendFrame 2 b
@@ -130,13 +136,13 @@ partial def wsRecvLoop (ws : WSConn) (acc : Option (UInt8 × ByteArray)) : IO (O
 def WSConn.recv (ws : WSConn) : IO (Option WSMessage) := wsRecvLoop ws none
 
 /-- 回應 101 Switching Protocols 並建立 WebSocket 連線。 -/
-def WSConn.handshake (s : Stream) (key : String) : IO WSConn := do
+def WSConn.handshake (s : Stream) (key : String) (outbox : Outbox) : IO WSConn := do
   let resp :=
     "HTTP/1.1 101 Switching Protocols\r\n" ++
     "upgrade: websocket\r\n" ++
     "connection: Upgrade\r\n" ++
     s!"sec-websocket-accept: {acceptKey key}\r\n\r\n"
   s.conn.send resp.toUTF8
-  return { stream := s }
+  return { stream := s, outbox := outbox }
 
 end LeanWeb

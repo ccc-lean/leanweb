@@ -66,7 +66,7 @@ async def main():
     st, obj = post_json("/api/messages", {"author": "a"})
     check("missing field -> 422", st == 422)
     st, ct, body = get("/api/messages")
-    msgs = json.loads(body)
+    msgs = json.loads(body)["items"]
     check("GET /api/messages lists stored message",
           any(m["text"] == "rest hello" and m["author"] == "tester" for m in msgs))
 
@@ -85,7 +85,7 @@ async def main():
         check("form POST redirects (303) to /#guestbook", e.code == 303 and e.headers.get("location") == "/#guestbook")
     st, ct, body = get("/api/messages")
     check("form submission stored with decoded fields",
-          any(m["author"] == "form user" and m["text"] == "hi there!" for m in json.loads(body)))
+          any(m["author"] == "form user" and m["text"] == "hi there!" for m in json.loads(body)["items"]))
 
     # --- WebSocket：hello、HTTP 寫入的廣播、聊天、客戶端計數 ---
     async with websockets.connect(WS) as a:
@@ -108,7 +108,7 @@ async def main():
             ev = json.loads(await asyncio.wait_for(a.recv(), 5))
             check("ws chat message broadcast", ev["message"]["text"] == "over websocket" and ev["message"]["author"] == "bee")
             st, ct, body = get("/api/messages")
-            check("ws chat message persisted", any(m["text"] == "over websocket" for m in json.loads(body)))
+            check("ws chat message persisted", any(m["text"] == "over websocket" for m in json.loads(body)["items"]))
 
             # 無效的 ws 訊息回 error 事件
             # 廣播會包含發送者自己，因此讀到 error 事件為止
