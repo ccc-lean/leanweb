@@ -1,0 +1,16 @@
+[package]
+name = "leantls"
+version = "0.1.0"
+edition = "2021"
+description = "TLS (rustls) backend for leanweb, exposed as a sans-IO C ABI"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+rustls-pemfile = "2"
+
+[profile.release]
+opt-level = 2

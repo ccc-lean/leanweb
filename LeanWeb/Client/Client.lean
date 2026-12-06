@@ -18,8 +18,8 @@ structure Options where
   /-- 回應大小上限（位元組）。 -/
   maxBytes : Nat := 10 * 1024 * 1024
   userAgent : String := "leanweb-client/0.1"
-  /-- 僅供測試：HTTPS 時不驗證憑證（對應 curl -k）。正式使用請保持 false。 -/
-  insecureTls : Bool := false
+  /-- HTTPS 信任的 CA 憑證（PEM 檔）。空字串表示使用內建的 Mozilla 根憑證。 -/
+  caFile : String := ""
   /-- 額外的請求標頭。 -/
   headers : Array (String × String) := #[]
   deriving Inhabited
@@ -57,11 +57,11 @@ def connectTo (host : String) (port : UInt16) (timeoutMs : Nat) : IO Conn := do
     Std.Async.sleep (Std.Time.Millisecond.Offset.ofInt (Int.ofNat timeoutMs))
     pure false
   if (← (Std.Async.Async.race connected timer).block) then
-    return ⟨sock⟩
+    return Conn.plain sock
   else
     throw (IO.userError s!"connect timeout: {host}:{port}")
 
-/-- 讀取直到對方關閉（每次讀取有閒置逾時，總大小有上限）。 -/
+/-- 讀取直到對方關閉（每次讀取有閒置逾時，總大小有上限）。有 TLS 時回傳解密後的內容。 -/
 partial def readAll (c : Conn) (acc : ByteArray) (opts : Options) : IO ByteArray := do
   match ← c.recvTimeout opts.timeoutMs with
   | none => return acc
@@ -74,61 +74,28 @@ partial def readAll (c : Conn) (acc : ByteArray) (opts : Options) : IO ByteArray
 def mergeHeaders (opts : Options) : Array (String × String) :=
   #[("user-agent", opts.userAgent)] ++ opts.headers
 
-/-- 直接以 TCP 送出 HTTP/1.1 請求（http）。 -/
-def requestTCP (opts : Options) (method : String) (url : Url) (body : ByteArray) : IO Response := do
-  let conn ← connectTo url.host url.port opts.timeoutMs
+/-- 送出一次 HTTP/1.1 請求（不跟隨重新導向）。https 會先做 TLS 握手。 -/
+def requestOnce (opts : Options) (method : String) (url : Url) (body : ByteArray) : IO Response := do
+  let tcp ← connectTo url.host url.port opts.timeoutMs
+  let conn ←
+    if url.scheme == "https" then tcp.startClientTls url.host opts.caFile opts.timeoutMs
+    else pure tcp
   let hostHeader :=
     if url.port == Url.defaultPort url.scheme then url.host else s!"{url.host}:{url.port}"
-  conn.send (serializeRequest method hostHeader url.path (mergeHeaders opts) body)
-  let raw ← readAll conn ByteArray.empty opts
-  conn.close
+  let raw ← try
+      conn.send (serializeRequest method hostHeader url.path (mergeHeaders opts) body)
+      readAll conn ByteArray.empty opts
+    finally
+      conn.close
   match parseResponse raw with
   | .ok r => return r
   | .error e => throw (IO.userError s!"bad response from {url.host}: {e}")
-
-/-- 透過系統的 `curl` 發出 HTTPS 請求（本函式庫沒有 TLS 實作）。 -/
-def requestCurl (opts : Options) (method : String) (url : Url) (body : ByteArray) : IO Response := do
-  let stamp ← IO.monoNanosNow
-  let base := s!"/tmp/leanweb-curl-{stamp}"
-  let hdrFile := base ++ ".h"
-  let bodyFile := base ++ ".b"
-  let inFile := base ++ ".in"
-  let hasBody := body.size > 0
-  if hasBody then IO.FS.writeBinFile inFile body
-  let headerArgs := (mergeHeaders opts).toList.foldr (fun (k, v) acc => "-H" :: s!"{k}: {v}" :: acc) []
-  let args : Array String :=
-    #["-sS", "--http1.1", "--max-time", toString (opts.timeoutMs / 1000 + 1),
-      "--max-filesize", toString opts.maxBytes,
-      "-X", method, "-D", hdrFile, "-o", bodyFile] ++
-    (if opts.insecureTls then #["-k"] else #[]) ++ headerArgs.toArray ++
-    (if hasBody then #["--data-binary", "@" ++ inFile] else #[]) ++
-    #[url.toString]
-  let out ← IO.Process.output { cmd := "curl", args := args }
-  let cleanup : IO Unit := do
-    for f in [hdrFile, bodyFile, inFile] do
-      try IO.FS.removeFile f catch _ => pure ()
-  if out.exitCode != 0 then
-    cleanup
-    throw (IO.userError s!"curl failed ({out.exitCode}): {out.stderr.trimAsciiEnd}")
-  let hdrRaw ← IO.FS.readBinFile hdrFile
-  let bodyBytes ← IO.FS.readBinFile bodyFile
-  cleanup
-  -- -D 可能含多段標頭（例如 100 Continue）；取最後一段
-  let blocks := (String.fromUTF8! hdrRaw).splitOn "\r\n\r\n" |>.filter (!·.isEmpty)
-  match blocks.getLast? with
-  | none => throw (IO.userError "curl produced no headers")
-  | some last =>
-    match parseHead last with
-    | .ok (status, headers) => return { status := status, headers := headers, body := bodyBytes }
-    | .error e => throw (IO.userError e)
 
 def isRedirect (s : Nat) : Bool := s == 301 || s == 302 || s == 303 || s == 307 || s == 308
 
 /-- 送出請求並跟隨重新導向。 -/
 partial def fetch (opts : Options) (method : String) (url : Url) (body : ByteArray) (hops : Nat) : IO Reply := do
-  let resp ←
-    if url.scheme == "https" then requestCurl opts method url body
-    else requestTCP opts method url body
+  let resp ← requestOnce opts method url body
   match resp.header? "location" with
   | some loc =>
     if isRedirect resp.status && hops < opts.maxRedirects then

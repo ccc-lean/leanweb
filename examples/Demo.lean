@@ -53,12 +53,15 @@ def app : App :=
   |>.post "/echo" (fun c => pure (Response.bytes c.req.body "application/octet-stream"))
   |>.ws "/ws" (fun _ ws => echoLoop ws)
 
-/-- 用法：demo [連接埠] [HTTP 閒置逾時 ms] [最大連線數] [WebSocket 閒置逾時 ms] -/
+/-- 用法：demo [連接埠] [HTTP 閒置 ms] [最大連線數] [WebSocket 閒置 ms] [憑證 PEM] [私鑰 PEM]
+    提供憑證與私鑰時以 HTTPS/WSS 提供服務（由 Rust 的 rustls 處理 TLS）。 -/
 def main (args : List String) : IO Unit := do
   let nat (i : Nat) (d : Nat) : Nat := ((args.getD i "").toNat?).getD d
   let port := (nat 0 8080).toUInt16
   let config : ServerConfig := {
     idleTimeoutMs := nat 1 30000
     maxConnections := nat 2 1024
-    wsIdleTimeoutMs := nat 3 300000 }
+    wsIdleTimeoutMs := nat 3 300000
+    tlsCertFile := args.getD 4 ""
+    tlsKeyFile := args.getD 5 "" }
   app.run port config

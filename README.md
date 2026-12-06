@@ -1,31 +1,41 @@
 # leanweb
 
-純 Lean 4 撰寫的 Web 框架，分為兩部分：
+以 Lean 4 撰寫的 Web 框架，分為兩部分：
 
-- **server**（`LeanWeb.App`、`LeanWeb.Web.*`）：HTTP/1.1、WebSocket（RFC 6455），HTTPS/WSS 透過 TLS 代理。
-- **client**（`LeanWeb.Client.*`）：HTTP 請求與爬蟲。HTTP 直接以 TCP 連線；HTTPS 由系統的 `curl` 執行。
+- **server**（`LeanWeb.App`、`LeanWeb.Web.*`）：HTTP/1.1、WebSocket（RFC 6455），以及 HTTPS/WSS。
+- **client**（`LeanWeb.Client.*`）：HTTP 請求與爬蟲，支援 HTTPS。
 
-- 工具鏈：Lean **4.36.0**（`lean-toolchain`）
+TLS 由 Rust 的 [rustls](https://github.com/rustls/rustls) 處理（位於 `tls/`），其餘部分（HTTP、WebSocket、路由、爬蟲、SHA-1、Base64）都是 Lean。
+
+- 工具鏈：Lean **4.36.0**（`lean-toolchain`），另需 **Rust（cargo）** 與 **cc** 來建置 TLS 後端
 - 傳輸層：`Std.Async.TCP`（標準函式庫）
-- 其餘全部自行實作：SHA-1、Base64、HTTP/1.1 請求解析與回應序列化、WebSocket 框架編碼／解碼與握手、路由、中介層
+- TLS：Rust `rustls` 0.23（ring 提供者），經 C ABI 呼叫
+- 其餘自行實作：SHA-1、Base64、HTTP/1.1 解析與序列化、WebSocket 框架與握手、路由、中介層、爬蟲
 
 ## 快速開始
 
 ```bash
-lake build demo
-lake exe demo 8080            # 啟動範例伺服器（預設監聽 127.0.0.1）
+sh tls/build.sh               # 先建置 TLS 後端（Rust + C 薄包裝）
+lake build demo crawl clienttest cryptotest
+./.lake/build/bin/demo 8080   # HTTP 伺服器（預設監聽 127.0.0.1）
 ```
+
+`tls/build.sh` 會執行 `cargo build --release` 並產生 `tls/build/libleanweb_tls_shim.a`。之後若修改了 Rust 程式碼，請重新執行它，它會刪除舊的可執行檔，讓 Lake 重新連結。
 
 瀏覽 http://127.0.0.1:8080/ 可以看到 WebSocket 回顯範例頁面。
 
-## 伺服器設定（逾時與連線上限）
+## 伺服器設定（逾時、連線上限、HTTPS）
 
 ```lean
 def main : IO Unit :=
-  app.run 8080 { idleTimeoutMs := 30000,     -- HTTP 讀取閒置逾時（毫秒）
+  app.run 8443 { idleTimeoutMs := 30000,     -- HTTP 讀取閒置逾時（毫秒）
                  wsIdleTimeoutMs := 300000,  -- WebSocket 閒置逾時（毫秒）
-                 maxConnections := 1024 }    -- 同時連線上限，超過回 503
+                 maxConnections := 1024,     -- 同時連線上限，超過回 503
+                 tlsCertFile := "chain.pem", -- PEM 憑證鏈（葉憑證在前，CA 在後）
+                 tlsKeyFile := "key.pem" }   -- PEM 私鑰；兩者都設定時啟用 HTTPS/WSS
 ```
+
+示範程式：`./.lake/build/bin/demo 8443 30000 1024 300000 chain.pem key.pem`。
 
 - 閒置逾時：每次讀取都有上限。連線閒置超過時間、或只送了一半的請求，會被關閉。WebSocket 每收到一次資料就重設計時，持續活動的連線不會被中斷。
 - 連線上限：超過時新連線立即收到 `503 Service Unavailable` 並關閉，不會佔用處理資源。
@@ -93,7 +103,7 @@ let opts : Options := { timeoutMs := 5000, maxRedirects := 5, maxBytes := 100000
 - 逾時：`timeoutMs` 同時套用於連線與每次讀取。
 - 回應大小：超過 `maxBytes` 會拋出錯誤。
 - 支援 `Content-Length`、`chunked` 傳輸編碼，以及讀到連線關閉為止的回應。
-- HTTPS：本函式庫沒有 TLS，`https://` 會呼叫系統的 `curl`（需要 curl 在 PATH 中）。`insecureTls := true` 對應 `curl -k`，只用於測試自簽憑證，正式使用請保持 false。
+- HTTPS：`https://` 由 rustls 處理，預設信任內建的 Mozilla 根憑證（`webpki-roots`）。要信任私有 CA 時，設定 `caFile := "/path/ca.pem"`。憑證會被完整驗證（含主機名稱）。
 
 ### 爬蟲
 
@@ -113,34 +123,32 @@ let pages ← crawl seed (maxPages := 50) {} (sameHost := true) (delayMs := 200)
 sh tests/run_all.sh
 ```
 
-需要 `pip install websockets`，HTTPS 測試另需 `openssl` 指令。腳本會依序執行：
+需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`。腳本會依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
 | `CryptoTest` | SHA-1 與 Base64 與 Python `hashlib`/`base64` 的結果逐一比對 | 全部一致 |
 | `test_http.py` | 路由、參數、404/405、1 MB POST、keep-alive pipelining、格式錯誤回 400、HTTP/1.0、URL 解碼 | 10/10 |
 | `test_ws.py` | 握手（由 `websockets` 驗證 Accept 值）、文字/二進位回顯、126 與 127 長度訊框（200 KB）、50 則依序訊息、ping/pong、關閉、20 個並行連線、未知路徑拒絕 | 9/9 |
-| `test_https.py` | 經 TLS 代理的 HTTPS GET 與 WSS 回顯 | PASS |
-| `ClientTest` | client 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及經 TLS 代理的 HTTPS | 27/27 |
+| `test_tls.py` | 原生 TLS：以真正的 CA 驗證的 HTTPS、WSS 10 則訊息、300KB 的 HTTPS POST、未信任的憑證被拒絕 | 4/4 |
+| `ClientTest` | client 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 27/27 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
 
-## HTTPS 的實際狀況（重要）
+## TLS 的實作與限制
 
-**leanweb 本身不實作 TLS。** 以純 Lean 實作 TLS 1.3（X25519、AES-GCM、SHA-256、憑證鏈驗證）是獨立的大型專案，超出本框架目前的範圍，也無法在沒有經過審計的情況下保證安全性。
+TLS 由 Rust 的 rustls 處理，Lean 只負責網路 I/O。設計採用 sans-IO：
 
-建議做法是在前面放一個 TLS 終止的反向代理，leanweb 只處理明文 HTTP：
+- Rust（`tls/src/lib.rs`）只處理位元組：`feed`（餵入密文）、`take_outgoing`（取出待送密文）、`write_plain`（加密）、`take_plain`（取出明文）。它不開 socket，也不開執行緒。
+- C 薄包裝（`tls/c/leanweb_tls.c`）把 Lean 的 `String`、`ByteArray`、`IO` 結果轉成 C ABI。
+- Lean（`LeanWeb/Tls/Ffi.lean`、`LeanWeb/Web/Net.lean`）用 `Std.Async.TCP` 收發，並在 `Conn` 的 `send` 與 `recvTimeout` 中透明地加解密。
 
-```
-# Caddyfile（自動取得 Let's Encrypt 憑證）
-example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
-WebSocket 經反向代理時，Caddy 與 Nginx 都會自動處理 `Upgrade` 標頭（Nginx 需設定 `proxy_set_header Upgrade $http_upgrade` 與 `Connection "upgrade"`）。
-
-`tests/tls_proxy.py` 是一個用 Python `ssl` 寫的測試用代理，只用來驗證整條 HTTPS/WSS 路徑可以運作，**不要用於正式環境**。
+限制：
+- 伺服器憑證必須是 PEM 格式，並且要提供完整的憑證鏈（葉憑證在前）。
+- 只提供伺服器端的單向 TLS，沒有客戶端憑證驗證（mTLS）。
+- 沒有 OCSP / CRL 檢查，也沒有 ALPN（因此不支援 HTTP/2）。
+- 憑證熱更新需要重新啟動伺服器。
+- 測試用憑證請用 `tests/make_test_certs.sh` 產生，它會建立 CA 並由 CA 簽發含 SAN 的伺服器憑證。
 
 ## 關於 `Std.Http`
 
@@ -148,13 +156,12 @@ WebSocket 經反向代理時，Caddy 與 Nginx 都會自動處理 `Upgrade` 標�
 
 ## 目前的限制
 
-- client 的 HTTPS 依賴系統的 `curl`，每個 HTTPS 請求都會啟動一個 curl 程序，速度較慢；純 Lean 的 TLS 仍未實作。
 - client 沒有連線池與 keep-alive，每個請求都是新連線。回應會完整讀入記憶體（受 `maxBytes` 限制）。
 - client 不解壓縮 `gzip`、不處理 cookie、不遵守 `robots.txt`。爬蟲請自行遵守目標網站的規範，並設定適當的 `delayMs`。
 - HTML 只擷取 `href`，不執行 JavaScript，也不處理 `<base>` 標籤。
 - DNS 使用系統解析器，`timeoutMs` 不包含 DNS 解析時間。
 - server 不支援 chunked 傳輸編碼（請求與回應都以 `Content-Length` 為準）。
-- 不支援 TLS（見上文）與 HTTP/2。
+- 不支援 HTTP/2。
 - 不做 URL 路徑的百分比解碼以外的正規化，不提供靜態檔案服務。
 - WebSocket 的訊息總大小與單一訊框大小有上限（單框 16 MiB），超過會關閉連線。
 - 伺服器預設只監聽 `127.0.0.1`，對外服務時請透過反向代理，或自行修改監聽位址。

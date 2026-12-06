@@ -75,13 +75,13 @@ def liveTests (base : String) : IO (Array Bool) := do
   r := r.push (← expectEq "maxBytes enforced" tooBig.toOption.isSome false)
   return r
 
-/-- HTTPS 即時測試：經 TLS 代理（自簽憑證）到示範伺服器的 /hello/https。 -/
-def httpsTests (base : String) : IO (Array Bool) := do
-  let r ← (get s!"{base}/hello/https" { timeoutMs := 5000, insecureTls := true }).toBaseIO
+/-- HTTPS 即時測試：到原生 TLS 伺服器的 /hello/https，信任自簽憑證 caPath。 -/
+def httpsTests (base caPath : String) : IO (Array Bool) := do
+  let r ← (get s!"{base}/hello/https" { timeoutMs := 5000, caFile := caPath }).toBaseIO
   match r with
-  | .ok reply => return #[← expectEq "live https via curl" reply.text "hello, https!"]
+  | .ok reply => return #[← expectEq "live https (native TLS)" reply.text "hello, https!"]
   | .error e =>
-    IO.println s!"FAIL live https via curl: {e}"
+    IO.println s!"FAIL live https (native TLS): {e}"
     return #[false]
 
 def main (args : List String) : IO UInt32 := do
@@ -89,7 +89,8 @@ def main (args : List String) : IO UInt32 := do
   if let some base := args.head? then
     all := all ++ (← liveTests base)
   if let some httpsBase := args[1]? then
-    all := all ++ (← httpsTests httpsBase)
+    let caPath := args[2]?.getD ""
+    all := all ++ (← httpsTests httpsBase caPath)
   let failed := all.filter (fun ok => !ok) |>.size
   IO.println s!"{all.size} checks, {failed} failed"
   return (if failed == 0 then 0 else 1)
