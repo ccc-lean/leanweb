@@ -37,6 +37,10 @@ cp -r examples/webapp/public /opt/leanweb/public
 | `LEANWEB_TLS_KEY_FILE` | 空 | PEM 私鑰；與憑證同時設定時啟用 HTTPS/WSS |
 | `LEANWEB_MESSAGES_FILE` | 空 | 留言板持久化檔案（追加式 JSON 行）；空表示只存在記憶體 |
 | `LEANWEB_SESSION_SECRET` | 空 | session 簽章金鑰（hex，建議 32 位元組）；未設定時每次啟動隨機產生，重啟後所有 session 失效 |
+| `LEANWEB_TRUSTED_PROXIES` | 空 | 可信代理的 IPv4 清單（逗號分隔）；只有這些代理可以設定 `X-Forwarded-For`／`-Proto` |
+| `LEANWEB_RATE_LIMIT` | 空 | 限流 `capacity,refillPerSec`（例如 `60,1`＝突發 60、每秒回填 1）；未設定時不限流 |
+| `LEANWEB_HSTS_MAX_AGE` | 空 | 設定時輸出 `Strict-Transport-Security: max-age=N` |
+| `LEANWEB_CSP` | 空 | 設定時輸出 `Content-Security-Policy` |
 
 若由反向代理 termination TLS（建議），不需要設定 `LEANWEB_TLS_*`。
 
@@ -147,9 +151,10 @@ server {
 }
 ```
 
-leanweb 目前**不信任** `X-Forwarded-For` / `X-Forwarded-Proto`，`/api/health` 與日誌中的來源資訊
-不會反映代理後的真實客戶端；可信代理的處理排在 v1.5。`x-request-id` 由 leanweb 沿用或產生，
-也可以在代理層注入 `X-Request-Id`（Nginx 的 `$request_id`）。
+leanweb 只信任 `LEANWEB_TRUSTED_PROXIES` 列出的代理：對端在其中時，`X-Forwarded-For`（取最右邊的
+非可信位址，可抵擋客戶端偽造）與 `X-Forwarded-Proto` 才會被採用。上面的 Caddy／Nginx 範例都會覆寫
+`X-Forwarded-For`，請把代理的 IP 加進環境變數（例如 Nginx 在本機：`LEANWEB_TRUSTED_PROXIES=127.0.0.1`）。
+`x-request-id` 由 leanweb 沿用或產生，也可以在代理層注入（Nginx 的 `$request_id`）。
 
 ## 日誌、指標與健康檢查
 
@@ -219,5 +224,6 @@ session 失效（使用者需重新取得 cookie）；目前不支援雙金鑰�
 - [ ] `LEANWEB_SHUTDOWN_TIMEOUT_MS` < systemd `TimeoutStopSec`
 - [ ] 反向代理設定 WebSocket Upgrade 與 SSE 不緩衝
 - [ ] `/metrics` 只開放給監控網路
+- [ ] 反向代理在後面時，設定 `LEANWEB_TRUSTED_PROXIES`（限流與日誌才會看到真實客戶端 IP）
 - [ ] `LEANWEB_MESSAGES_FILE` 所在目錄可寫入且有備份
 - [ ] 憑證更新流程：目前需重啟程序（熱載入排在 v1.5）

@@ -175,19 +175,37 @@ def apiDocs : Array RouteDoc :=
          responses := #[ (201, { description := "已建立，回傳新留言的 id" }),
                          (422, { description := "輸入驗證失敗（統一錯誤格式）" }) ] } } ]
 
-def mkApp (st : Store) (publicDir : String) : App :=
+/-- 範例應用的可選元件（由環境變數決定）。 -/
+structure AppOptions where
+  rateLimiter : Option RateLimiter := none
+  trustedProxies : Array String := #[]
+  hstsMaxAgeSec : Option Nat := none
+  csp : Option String := none
+
+def mkApp (st : Store) (publicDir : String) (opts : AppOptions) : App :=
+  let secHeaders : SecurityHeadersConfig := {
+    nosniff := true
+    hstsMaxAgeSec := opts.hstsMaxAgeSec
+    contentSecurityPolicy := opts.csp }
   let api : App :=
     App.empty
     |>.use (structuredLogging (some st.metrics))
+    |>.use (securityHeaders secHeaders)
+    |>.use (match opts.rateLimiter with
+      | some rl => RateLimiter.middleware rl
+      | none => fun next ctx => next ctx)
     |>.get "/" (fun c => serveFileConditional (System.FilePath.mk publicDir) c.req "index.html")
     |>.static "/static" publicDir
     |>.get "/metrics" (fun _ => do
         let ws ← st.hub.size
         let body ← Metrics.renderPrometheus st.metrics ws
         return Response.bytes body.toUTF8 "text/plain; version=0.0.4; charset=utf-8")
-    |>.get "/api/health" (fun _ => do
+    |>.get "/api/health" (fun c => do
         let n ← st.hub.size
-        return Response.json (Json.mkObj [("ok", Lean.toJson true), ("clients", Lean.toJson n)]))
+        return Response.json (Json.mkObj [
+          ("ok", Lean.toJson true), ("clients", Lean.toJson n),
+          ("client_ip", toJson (c.req.clientIp opts.trustedProxies)),
+          ("scheme", toJson (c.req.scheme opts.trustedProxies))]))
     |>.cors #["http://localhost:3000"]   -- CORS 白名單：前端在另一個來源（例如開發伺服器）時可呼叫 API
     |>.get "/api/messages" (fun c => do
         let limit ← Ctx.queryOr Nat c "limit" 50
@@ -305,11 +323,43 @@ def main (args : List String) : IO Unit := do
     hub := ← Hub.new
     metrics := metrics
     session := { secret := secret } }
+  -- 可信代理：逗號分隔的 IPv4
+  let trustedProxies ←
+    match ← IO.getEnv "LEANWEB_TRUSTED_PROXIES" with
+    | none => pure #[]
+    | some raw =>
+      match parseTrustedProxies? raw with
+      | some arr => pure arr
+      | none => do
+        IO.eprintln "[leanweb] LEANWEB_TRUSTED_PROXIES is not a comma-separated list of IPv4 addresses; ignoring"
+        pure #[]
+  -- 限流：`capacity,refillPerSec`（例如 60,1）；未設定時不限流
+  let rateLimiter ←
+    match ← IO.getEnv "LEANWEB_RATE_LIMIT" with
+    | none => pure none
+    | some raw =>
+      match raw.splitOn "," with
+      | [cap, refill] =>
+        match trimStr cap |>.toNat?, trimStr refill |>.toNat? with
+        | some c, some r => some <$> RateLimiter.new { capacity := c, refillPerSec := r, trustedProxies := trustedProxies }
+        | _, _ =>
+          IO.eprintln "[leanweb] LEANWEB_RATE_LIMIT must be `capacity,refillPerSec`; ignoring"
+          pure none
+      | _ =>
+        IO.eprintln "[leanweb] LEANWEB_RATE_LIMIT must be `capacity,refillPerSec`; ignoring"
+        pure none
+  let hstsMaxAgeSec := (← IO.getEnv "LEANWEB_HSTS_MAX_AGE").bind String.toNat?
+  let csp ← IO.getEnv "LEANWEB_CSP"
+  let opts : AppOptions := {
+    rateLimiter := rateLimiter
+    trustedProxies := trustedProxies
+    hstsMaxAgeSec := hstsMaxAgeSec
+    csp := csp }
   let base : ServerConfig := { tlsCertFile := args.getD 2 "", tlsKeyFile := args.getD 3 "" }
   let config : ServerConfig := {
     (← ServerConfig.fromEnv base) with
     onActiveConnections := some metrics.setActiveConnections }
   if !messagesFile.isEmpty then
     IO.println s!"[leanweb] messages file: {messagesFile}"
-  (mkApp st publicDir).run port config
+  (mkApp st publicDir opts).run port config
   IO.Process.exit 0

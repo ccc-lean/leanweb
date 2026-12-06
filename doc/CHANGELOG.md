@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.5（部分完成）
+
+### 完成
+
+- **限流（per-IP token bucket）**：`RateLimiter`（容量＝突發上限，每秒回填），
+  以用戶端 IP 為鍵（可信代理時用 `X-Forwarded-For` 解析出的 IP）。超過容量回統一格式的 429
+  （`code: "rate_limited"`）並附整數秒的 `Retry-After`。`webapp` 以
+  `LEANWEB_RATE_LIMIT=capacity,refillPerSec` 啟用（未設定時不限流）。
+- **可信代理**：`LEANWEB_TRUSTED_PROXIES`（逗號分隔的 IPv4）。只有對端是可信代理時才採用
+  `X-Forwarded-For`（由右往左找第一個非可信位址，可抵擋客戶端偽造的 XFF）與
+  `X-Forwarded-Proto`。`Request.clientIp` / `Request.scheme` 是公開 API；
+  `/api/health` 現在回報 `client_ip` 與 `scheme`。連線層新增 `Conn.peerAddr`（accept 時取得對端 IP），
+  請求新增 `peerIp` 與 `secure` 欄位。
+- **安全標頭中介層**：`securityHeaders`（`X-Content-Type-Options: nosniff` 預設開；
+  `Strict-Transport-Security`、`Content-Security-Policy`、`X-Frame-Options` 可設定）。
+  `webapp` 經 `LEANWEB_HSTS_MAX_AGE` 與 `LEANWEB_CSP` 啟用。
+
+### 未完成（移到之後的版本）
+
+- TLS 進階：SNI 多憑證、SIGHUP 熱載入憑證、客戶端憑證（mTLS）——需要 Rust/C FFI 的變更。
+- 自有監聽 socket（零停機重啟）——需要自有 socket 層與 fd 傳遞。
+- 安全標頭的 HSTS 目前不看請求協定（瀏覽器會忽略 HTTP 上的 HSTS；之後可依 `scheme` 條件輸出）。
+
+### 測試
+
+- `test_security.py`（16 項）：預設與設定的標頭、無／有可信代理時的 `client_ip`/`scheme`、
+  429 與 `Retry-After`、每個 XFF 獨立的 bucket、隨時間回填、無效設定會警告。
+
+### 相容性
+
+- `Request` 新增 `peerIp`、`secure` 欄位（預設值），`Conn` 新增 `peerAddr`；既有建構不受影響。
+- `/api/health` 的回應多了 `client_ip` 與 `scheme` 欄位（既有欄位不變）。
+
+### 測試總計
+
+- 本機 macOS：254 個 PASS、0 個 FAIL（v1.4 的 238 項加上 `test_security.py` 的 16 項）。
+  Linux 由 GitHub Actions 驗證。
+
 ## v1.4
 
 ### 完成

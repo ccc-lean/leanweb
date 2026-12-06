@@ -209,6 +209,8 @@ def handleConn (app : App) (config : ServerConfig) (conn : Conn) : IO Unit := do
       match reqOpt with
       | none => keepGoing := false
       | some req =>
+        -- 填入連線層資訊：對端 IP 與是否 TLS
+        let req := { req with peerIp := conn.peerAddr, secure := conn.tls.isSome }
         if isWebSocketUpgrade req then
           match findWS app req.path, req.header? "sec-websocket-key" with
           | some (params, h), some key =>

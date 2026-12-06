@@ -1,6 +1,6 @@
 # leanweb 路線圖
 
-更新時點：v1.4 完成。每個版本完成後更新本文件，記錄已完成與未完成項目。
+更新時點：v1.5 部分完成。每個版本完成後更新本文件，記錄已完成與未完成項目。
 
 ## 版本狀態
 
@@ -10,8 +10,8 @@
 | v1.1 | 完成 | 本機測試 |
 | v1.2 | 完成 | 188 checks；本機 macOS 全綠，已 commit |
 | v1.3 | 完成 | 206 checks |
-| v1.4 | 完成 | 238 checks；本機 macOS 全綠 |
-| v1.5 | 未開始 | — |
+| v1.4 | 完成 | 238 checks |
+| v1.5 | 部分完成 | 254 checks；限流／可信代理／安全標頭完成，TLS 進階與自有 socket 未完成 |
 | v1.6 | 未開始 | — |
 
 ## 已完成
@@ -62,6 +62,14 @@
 - [x] `test_v14.py`（19 項）、`test_session.py`（13 項）、`CryptoTest` 的 SHA-256/HMAC 向量
 - [x] 部署文件補上 `LEANWEB_SESSION_SECRET` 的產生與輪替說明
 
+### v1.5（部分）
+
+- [x] 每 IP token bucket 限流（超過 429 ＋ `Retry-After`；`LEANWEB_RATE_LIMIT`）
+- [x] 可信代理：只信設定的代理的 `X-Forwarded-For` / `X-Forwarded-Proto`
+- [x] 安全標頭中介層：nosniff（預設開）、HSTS、CSP、X-Frame-Options
+- [x] 連線層取得對端 IP（`Conn.peerAddr`、`Request.peerIp`/`secure`）
+- [x] `test_security.py`（16 項）
+
 ### 橫向工作
 
 - [x] Mac 與 Linux 的 CI（GitHub Actions）
@@ -71,13 +79,11 @@
 
 ## 未完成
 
-### v1.5：安全與網路
+### v1.5 剩餘
 
-- [ ] 每 IP token bucket 限流（超過 429）
-- [ ] 可信代理：只信設定過的代理的 `X-Forwarded-For` / `X-Forwarded-Proto`
-- [ ] TLS 進階：SNI 多憑證、SIGHUP 熱載入、可選客戶端憑證
+- [ ] TLS 進階：SNI 多憑證、SIGHUP 熱載入、可選客戶端憑證（需 Rust/C FFI 變更）
 - [ ] 自有監聽 socket（C 實作），讓重啟可零停機
-- [ ] 安全標頭預設值（HSTS、X-Content-Type-Options、基本 CSP，可關閉）
+- [ ] HSTS 依請求協定條件輸出；IPv6 的限流鍵與精細控制
 
 ### v1.6：效能與誠實的對照
 
@@ -104,7 +110,7 @@
    並把 Std 的使用集中在 `Net.lean`。
 2. **單核環境的測試時間**：完整測試約 5 分鐘，接近單次工具呼叫上限。緩解：把測試拆成多個 CI job。
 3. **Rust 依賴的建置成本**：rustls 與 ring 增加建置門檻。緩解：提供預先建置的 release 檔案或文件化安裝。
-4. **排空期間佔埠**：要等 v1.5 的自有 socket 才能零停機；目前部署需接受重啟時的短暫中斷。
+4. **排空期間佔埠**：自有 socket 尚未實作；目前部署需接受重啟時的短暫中斷。
 5. **測試偶發崩潰**：v1.3 驗證時 `clienttest` 曾在 macOS 出現一次 SIGSEGV（重跑三次與整套重跑皆正常），
    尚未定位；若再發生需單獨追查 TLS teardown。
 

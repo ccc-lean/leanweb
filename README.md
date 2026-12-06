@@ -47,7 +47,9 @@ def main : IO Unit :=
 所有欄位也能用環境變數覆寫（命令列先套用、環境變數最後覆寫）：`LEANWEB_IDLE_TIMEOUT_MS`、
 `LEANWEB_WS_IDLE_TIMEOUT_MS`、`LEANWEB_REQUEST_TIMEOUT_MS`、`LEANWEB_SHUTDOWN_TIMEOUT_MS`、
 `LEANWEB_WS_OUTBOX_LIMIT`、`LEANWEB_MAX_CONNECTIONS`、`LEANWEB_TLS_CERT_FILE`、`LEANWEB_TLS_KEY_FILE`；
-`webapp` 另外支援 `LEANWEB_MESSAGES_FILE`（持久化）與 `LEANWEB_SESSION_SECRET`（session 簽章金鑰，hex）。
+`webapp` 另外支援 `LEANWEB_MESSAGES_FILE`（持久化）、`LEANWEB_SESSION_SECRET`（session 簽章金鑰，hex）、
+`LEANWEB_TRUSTED_PROXIES`（可信代理）、`LEANWEB_RATE_LIMIT`（`capacity,refillPerSec`）、
+`LEANWEB_HSTS_MAX_AGE` 與 `LEANWEB_CSP`（安全標頭）。
 應用程式可用 `ServerConfig.fromEnv base` 取得合併後的設定；`App.run` 啟動時會印出生效設定。
 完整的部署範例（systemd、Caddy、Nginx）見 [`doc/deploy.md`](doc/deploy.md)。
 
@@ -69,6 +71,14 @@ let config : ServerConfig := {
   並把 request id 寫進回應標頭。`structuredLogging none` 只做日誌與 request id。
 - `/metrics` 是應用自己掛的路由（框架不強制）；`webapp` 範例已提供，並以 `Hub.size` 填入 WebSocket 客戶端數。
 - WebSocket 升級請求不經過 HTTP 中介層，因此不計入 HTTP 指標，也沒有該行日誌。
+
+## v1.5 新增與變更（部分）
+
+- **限流**：per-IP token bucket（`LEANWEB_RATE_LIMIT=capacity,refillPerSec`），超過回 429 ＋ `Retry-After`。
+- **可信代理**：`LEANWEB_TRUSTED_PROXIES=ip1,ip2`；只有可信代理的 `X-Forwarded-For`／`X-Forwarded-Proto`
+  會被採用（`Request.clientIp` / `Request.scheme`）。
+- **安全標頭**：`securityHeaders` 中介層（nosniff 預設開；HSTS／CSP／X-Frame-Options 可設定）。
+- TLS 進階（SNI／熱載入／mTLS）與自有監聽 socket 尚未完成，見 `doc/roadmap.md`。
 
 ## v1.4 新增與變更
 
@@ -278,7 +288,7 @@ sh tests/run_all.sh
 
 需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。
 
-GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **238 PASS / 0 FAIL**。腳本依序執行：
+GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **254 PASS / 0 FAIL**。腳本依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
@@ -298,6 +308,7 @@ GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-
 | `test_observability.py` | request id 沿用與產生、JSON 日誌、Prometheus 指標、持久化與重啟還原、損壞行容錯 | 18/18 |
 | `test_v14.py` | 統一錯誤格式（404/405/500 與 request id 一致性）、typed 參數 422、OpenAPI spec 與 Swagger UI、路由群組 | 19/19 |
 | `test_session.py` | session cookie 屬性、HMAC 簽章驗證、CSRF 四種結果、竄改／偽造過期／垃圾 cookie | 13/13 |
+| `test_security.py` | 安全標頭（預設／設定）、可信代理的 client_ip／scheme、429 與 Retry-After、XFF 獨立 bucket、回填 | 16/16 |
 | `test_lifecycle.py` | 慢速請求被總時限關閉、SIGTERM 排空、排空期間新連線回 503、程序以 0 退出 | 6/6 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
@@ -335,8 +346,9 @@ v1.2 另外評估了 `Std.Http.Protocol.H1` 的解析器（Parsec + `Reader` 狀
 - 伺服器預設只監聽 `127.0.0.1`，對外服務時請透過反向代理，或自行修改監聽位址。
 - 有「每次讀取」的閒置逾時與「整個請求」的總時限；但大量連線時的記憶體用量沒有另外限制。
 - 每條連線使用一個 OS 執行緒，連線數很高時（數千條以上）會受到系統執行緒數限制。
-- 沒有內建限流、可信代理（`X-Forwarded-For`）或安全標頭預設值（排在 v1.5）。
-- 重啟時舊程序在排空完成前仍佔用監聽埠，無法零停機；需要等 v1.5 的自有 socket。
+- 限流以 IP 為單位（可信代理時用 XFF）；IPv6 的精細控制尚未支援。
+- 安全標頭的 HSTS 目前不看請求協定（瀏覽器會忽略 HTTP 上的 HSTS）。
+- 重啟時舊程序在排空完成前仍佔用監聽埠，無法零停機（自有 socket 尚未實作）。
 - WebSocket 升級請求沒有結構化日誌與 HTTP 指標；`/metrics` 是每個程序各自一份。
 - session 是無狀態的簽章 cookie：資料都在 cookie 裡（有大小限制），伺服器端無法主動撤銷單一 session。
 - Swagger UI 頁面從 CDN 載入 swagger-ui；離線環境會顯示空白頁（spec 本身不受影響）。

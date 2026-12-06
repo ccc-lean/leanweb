@@ -71,6 +71,8 @@ end ServerConfig
 /-- 一條連線。`tls` 為 some 時，所有收發都經過 Rust（rustls）加解密。 -/
 structure Conn where
   sock : TCP.Socket.Client
+  /-- 對端的 IP 字串（accept 時取得；未知時為空）。 -/
+  peerAddr : String := ""
   tls : Option UInt64 := none
   /-- TLS session 不是執行緒安全的：有 TLS 時，所有對 session 的操作都在此鎖下進行。 -/
   tlsLock : Option (Std.Mutex Unit) := none
@@ -232,13 +234,17 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
         c.close
       | some n =>
         notify n
+        let peerIp ←
+          match (← (client.getPeerName).toBaseIO) with
+          | .ok sa => pure (toString sa.ipAddr)
+          | .error _ => pure ""
         let _ ← IO.asTask (prio := .dedicated) (do
           try
             let conn ←
               if config.tlsEnabled then
-                Conn.startServerTls (Conn.plain client) config.tlsCertFile config.tlsKeyFile config.idleTimeoutMs
+                Conn.startServerTls { (Conn.plain client) with peerAddr := peerIp } config.tlsCertFile config.tlsKeyFile config.idleTimeoutMs
               else
-                pure (Conn.plain client)
+                pure { (Conn.plain client) with peerAddr := peerIp }
             handler conn
           catch e =>
             IO.eprintln s!"[leanweb] connection error: {e}"

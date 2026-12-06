@@ -17,3 +17,4 @@ import LeanWeb.Web.Observability
 import LeanWeb.Web.Params
 import LeanWeb.Web.Session
 import LeanWeb.Web.OpenApi
+import LeanWeb.Web.Security

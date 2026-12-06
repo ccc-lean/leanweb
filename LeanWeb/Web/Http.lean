@@ -12,6 +12,10 @@ structure Request where
   body : ByteArray
   /-- 由分派層指派／沿用的 request id（`x-request-id`）。 -/
   requestId : String := ""
+  /-- TCP 對端的 IP（由伺服器填入；未知時為空）。 -/
+  peerIp : String := ""
+  /-- 這條連線是否為 TLS。 -/
+  secure : Bool := false
 
 namespace Request
 
@@ -29,6 +33,40 @@ def cookies (r : Request) : List (String × String) :=
 /-- 取得單一 cookie 的值。 -/
 def cookie? (r : Request) (name : String) : Option String :=
   (r.cookies.find? (·.1 == name)).map (·.2)
+
+/-- 此請求的可信來源是否為設定的可信代理之一。 -/
+def peerIsTrusted (r : Request) (trustedProxies : Array String) : Bool :=
+  !r.peerIp.isEmpty && trustedProxies.contains r.peerIp
+
+/-- 用戶端的真實 IP：
+    對端是可信代理時，從 `X-Forwarded-For` 由右往左找第一個「不在可信清單內」的位址
+    （代理會把看到的對端附加在最右邊，所以這樣可以抵擋客戶端偽造的 XFF）；
+    對端不是可信代理時，直接用對端 IP，完全忽略 XFF。 -/
+def clientIp (r : Request) (trustedProxies : Array String) : String :=
+  if !r.peerIsTrusted trustedProxies then r.peerIp
+  else
+    let entries := ((r.header? "x-forwarded-for").getD "").splitOn ","
+      |>.map trimStr |>.filter (!·.isEmpty)
+    Id.run do
+      let mut es := entries
+      let mut client := r.peerIp
+      repeat
+        match es.getLast? with
+        | none => break
+        | some last =>
+          if trustedProxies.contains last then
+            es := es.dropLast
+          else
+            client := last
+            break
+      return client
+
+/-- 請求協定：TLS 直連為 `https`；可信代理宣告的 `X-Forwarded-Proto` 次之；其餘為 `http`。 -/
+def scheme (r : Request) (trustedProxies : Array String) : String :=
+  if r.secure then "https"
+  else match r.peerIsTrusted trustedProxies, r.header? "x-forwarded-proto" with
+    | true, some p => p.toLower
+    | _, _ => "http"
 
 /-- 查詢字串參數（`?a=1&b=2`）。 -/
 def queryParam? (r : Request) (name : String) : Option String :=

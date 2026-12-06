@@ -109,6 +109,11 @@ sleep 4
 LEANWEB_SESSION_SECRET=00112233445566778899aabbccddeeff python3 tests/test_session.py $V14S_PORT
 kill $V14_SERVER $V14S_SERVER 2>/dev/null || true
 
+# v1.5：限流、可信代理與安全標頭（腳本自行啟動多個實例）
+SEC_PORT=$((WEBAPP_PORT+7))
+free_port $SEC_PORT
+python3 tests/test_security.py ./.lake/build/bin/webapp $SEC_PORT
+
 # 分頁測試需要乾淨的伺服器（會建立 210 則留言）
 W=$(start_webapp $((WEBAPP_PORT+3)))
 python3 tests/test_pagination.py $((WEBAPP_PORT+3))
