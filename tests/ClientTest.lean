@@ -47,6 +47,30 @@ def unitTests : IO (Array Bool) := do
   let p3 := parseResponse (bytesOf "HTTP/1.0 404 Nope\r\nX-A: 1\r\n\r\nclose-delimited")
   r := r.push (← expectEq "response close-delimited" (p3.toOption.map (fun x => (x.status, String.fromUTF8! x.body))) (some (404, "close-delimited")))
   r := r.push (← expectEq "response header lookup" ((p3.toOption.bind (·.header? "x-a"))) (some "1"))
+  -- 路由萬用字元與靜態檔案安全性
+  r := r.push (← expectEq "wildcard captures rest of path" (matchPattern (parsePattern "/static/*path") ["static", "a", "b.js"]) (some [("path", "a/b.js")]))
+  r := r.push (← expectEq "wildcard matches empty rest" (matchPattern (parsePattern "/static/*path") ["static"]) (some [("path", "")]))
+  r := r.push (← expectEq "named param still works" (matchPattern (parsePattern "/u/:id") ["u", "7"]) (some [("id", "7")]))
+  r := r.push (← expectEq "pattern mismatch" (matchPattern (parsePattern "/u/:id") ["x", "7"]) none)
+  r := r.push (← expectEq "safe path: parent segment rejected" (safeRelPath? "../etc/passwd") none)
+  r := r.push (← expectEq "safe path: inner parent rejected" (safeRelPath? "a/../b") none)
+  r := r.push (← expectEq "safe path: empty -> index.html" (safeRelPath? "") (some "index.html"))
+  r := r.push (← expectEq "safe path: trailing slash -> index" (safeRelPath? "dir/") (some "dir/index.html"))
+  r := r.push (← expectEq "safe path: duplicate slashes collapsed" (safeRelPath? "a//b") (some "a/b"))
+  r := r.push (← expectEq "safe path: backslash rejected" (safeRelPath? "a\\b") none)
+  r := r.push (← expectEq "mime: css" (mimeType "x/y.css") "text/css; charset=utf-8")
+  r := r.push (← expectEq "mime: unknown -> octet-stream" (mimeType "x.bin") "application/octet-stream")
+  -- 表單解析（application/x-www-form-urlencoded）
+  let formReq : Request :=
+    { method := "POST"
+      path := "/"
+      query := ""
+      version := "HTTP/1.1"
+      headers := #[("content-type", "application/x-www-form-urlencoded")]
+      body := bytesOf "a=1&b=x+y%21&c=k%3Dv" }
+  r := r.push (← expectEq "form params decoded" formReq.formParams [("a", "1"), ("b", "x y!"), ("c", "k=v")])
+  let nonForm : Request := { formReq with headers := #[("content-type", "application/json")] }
+  r := r.push (← expectEq "non-form content-type yields no params" nonForm.formParams.isEmpty true)
   -- HTML 連結擷取
   let hrefs := extractHrefs "<a href=\"/x\">, <A HREF='y?a=1&amp;b=2'> <a href=bare>"
   r := r.push (← expectEq "extract href (quotes, case, entities)" hrefs #["/x", "y?a=1&b=2", "bare"])

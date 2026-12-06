@@ -30,3 +30,7 @@ lean_exe clienttest where
 lean_exe cryptotest where
   root := `tests.CryptoTest
   moreLinkArgs := tlsLinkArgs
+
+lean_exe webapp where
+  root := `examples.WebApp
+  moreLinkArgs := tlsLinkArgs

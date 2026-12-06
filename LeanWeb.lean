@@ -10,3 +10,6 @@ import LeanWeb.Client.Url
 import LeanWeb.Client.Message
 import LeanWeb.Client.Client
 import LeanWeb.Client.Crawler
+import LeanWeb.Web.Static
+import LeanWeb.Web.Json
+import LeanWeb.Web.Hub

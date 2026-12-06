@@ -25,6 +25,24 @@ def queryParam? (r : Request) (name : String) : Option String :=
     | _ => none
   (pairs.find? (fun kv => urlDecode kv.1 == name)).map (fun kv => urlDecode kv.2)
 
+/-- 請求主體的文字內容（UTF-8）。 -/
+def bodyText (r : Request) : String := (String.fromUTF8? r.body).getD ""
+
+/-- 解析 `application/x-www-form-urlencoded` 表單（HTML `<form method="post">` 預設的編碼）。 -/
+def formParams (r : Request) : List (String × String) :=
+  let ct := ((r.header? "content-type").getD "").toLower
+  let isForm := decide ((ct.splitOn "application/x-www-form-urlencoded").length > 1)
+  if !isForm then []
+  else
+    (r.bodyText.splitOn "&").filterMap fun kv =>
+      match kv.splitOn "=" with
+      | [k] => if k.isEmpty then none else some (urlDecode k, "")
+      | k :: vs => some (urlDecode k, urlDecode ("=".intercalate vs))
+      | [] => none
+
+def formParam? (r : Request) (name : String) : Option String :=
+  (r.formParams.find? (·.1 == name)).map (·.2)
+
 def keepAlive (r : Request) : Bool :=
   match r.header? "connection" with
   | some v => v.toLower != "close"
@@ -45,10 +63,13 @@ def statusReason : Nat → String
   | 204 => "No Content"
   | 301 => "Moved Permanently"
   | 302 => "Found"
+  | 303 => "See Other"
   | 400 => "Bad Request"
   | 401 => "Unauthorized"
   | 403 => "Forbidden"
   | 404 => "Not Found"
+  | 409 => "Conflict"
+  | 422 => "Unprocessable Entity"
   | 405 => "Method Not Allowed"
   | 413 => "Payload Too Large"
   | 500 => "Internal Server Error"
@@ -69,6 +90,10 @@ def bytes (b : ByteArray) (contentType : String := "application/octet-stream") (
 /-- 查詢回應標頭（名稱不分大小寫）。 -/
 def header? (r : Response) (name : String) : Option String :=
   (r.headers.find? (fun p => p.1 == name.toLower)).map (·.2)
+
+/-- 重新導向（預設 303 See Other，用於表單送出後的 PRG 模式）。 -/
+def redirect (location : String) (status : Nat := 303) : Response :=
+  { status := status, headers := #[("location", location)], body := ByteArray.empty }
 
 def withHeader (r : Response) (name value : String) : Response :=
   { r with headers := r.headers.push (name, value) }

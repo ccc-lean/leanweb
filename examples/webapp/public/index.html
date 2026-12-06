@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>leanweb 留言板</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>leanweb 留言板</h1>
+    <span id="ws-status" class="badge">連線中…</span>
+  </header>
+
+  <main>
+    <section>
+      <h2>即時聊天（WebSocket）</h2>
+      <form id="ws-form">
+        <input id="ws-input" placeholder="輸入訊息後按送出" autocomplete="off" maxlength="500">
+        <button type="submit">送出</button>
+      </form>
+    </section>
+
+    <section id="guestbook">
+      <h2>留言（HTML 表單，不需 JavaScript）</h2>
+      <form id="form-post" method="post" action="/guestbook">
+        <label>暱稱 <input name="author" required maxlength="40"></label>
+        <label>內容 <input name="text" required maxlength="500"></label>
+        <button type="submit">送出（表單）</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>留言（fetch API，JSON）</h2>
+      <form id="fetch-form">
+        <input name="author" required maxlength="40" placeholder="暱稱">
+        <input name="text" required maxlength="500" placeholder="內容">
+        <button type="submit">送出（fetch）</button>
+        <p id="fetch-status" role="status"></p>
+      </form>
+    </section>
+
+    <section>
+      <h2>所有訊息</h2>
+      <ol id="messages"></ol>
+      <p class="muted">共 <span id="count">0</span> 則</p>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

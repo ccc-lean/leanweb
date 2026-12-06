@@ -26,15 +26,21 @@ inductive Route where
 def parsePattern (p : String) : List String :=
   (p.splitOn "/").filter (!·.isEmpty)
 
-/-- 比對路徑段；`:name` 為參數段，回傳擷取到的參數。 -/
+/-- 比對路徑段。`:name` 擷取單一段；`*name` 擷取剩餘所有段（以 `/` 連接，可用於靜態檔案）。 -/
 def matchPattern : List String → List String → Option (List (String × String))
   | [], [] => some []
-  | p :: ps, s :: ss =>
-    if p.startsWith ":" then
-      (matchPattern ps ss).map fun rest => (strOfChars (p.toList.drop 1), urlDecode s) :: rest
-    else if p == s then matchPattern ps ss
-    else none
-  | _, _ => none
+  | p :: ps, ss =>
+    if p.startsWith "*" then
+      some [(strOfChars (p.toList.drop 1), urlDecode ("/".intercalate ss))]
+    else
+      match ss with
+      | [] => none
+      | s :: rest =>
+        if p.startsWith ":" then
+          (matchPattern ps rest).map fun r => (strOfChars (p.toList.drop 1), urlDecode s) :: r
+        else if p == s then matchPattern ps rest
+        else none
+  | [], _ :: _ => none
 
 /-- 應用程式：路由表與全域中介層（先註冊者在外層）。 -/
 structure App where

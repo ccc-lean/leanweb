@@ -1,0 +1,19 @@
+:root { font-family: system-ui, -apple-system, "PingFang TC", sans-serif; color: #1d2330; }
+body { margin: 0; background: #f4f6fa; }
+header { display: flex; align-items: center; justify-content: space-between; padding: 1rem 1.5rem; background: #1d2330; color: #fff; }
+h1 { font-size: 1.25rem; margin: 0; }
+main { max-width: 720px; margin: 1.5rem auto; padding: 0 1rem; }
+section { background: #fff; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1rem; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+h2 { font-size: 1rem; margin: 0 0 .75rem; }
+form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+label { display: flex; gap: .4rem; align-items: center; }
+input { padding: .45rem .6rem; border: 1px solid #c9d1de; border-radius: 6px; font: inherit; flex: 1; min-width: 8rem; }
+button { padding: .45rem 1rem; border: 0; border-radius: 6px; background: #2b6cb0; color: #fff; font: inherit; cursor: pointer; }
+button:hover { background: #2c5282; }
+.badge { padding: .2rem .6rem; border-radius: 999px; font-size: .85rem; background: #718096; color: #fff; }
+.badge.ok { background: #2f855a; }
+.badge.bad { background: #c53030; }
+#messages { padding-left: 1.25rem; margin: 0; }
+#messages li { padding: .15rem 0; }
+.muted { color: #718096; font-size: .9rem; margin: .5rem 0 0; }
+#fetch-status { width: 100%; margin: 0; color: #2f855a; }

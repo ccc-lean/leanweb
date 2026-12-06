@@ -44,6 +44,36 @@ def main : IO Unit :=
 
 示範程式的參數：`lake exe demo [連接埠] [HTTP 閒置 ms] [最大連線數] [WebSocket 閒置 ms]`。
 
+## 靜態檔案
+
+```lean
+let app := App.empty |>.static "/static" "public"   -- /static/*path 對應到磁碟上的 public/
+```
+
+- 依副檔名決定 Content-Type（html、css、js、json、常見圖片與字型等，未知者為 `application/octet-stream`）。
+- 目錄對應 `index.html`（例如 `/static/` 或 `/static/docs/`）。
+- 安全性：拒絕含 `..` 的路徑（403）、拒絕反斜線與 NUL；不存在的檔案回 404。
+- 萬用字元路由 `*name` 可擷取剩餘所有路徑段，例如 `/files/*path` 的 `path` 為 `a/b/c.txt`。
+- 目前只支援 `GET`（`HEAD` 會回 405）。
+
+## 表單與 JSON
+
+- `req.formParams` / `req.formParam? "name"`：解析 `application/x-www-form-urlencoded`（HTML 表單預設編碼）。
+- `Response.redirect "/path"`：303 See Other，用於表單送出後的 PRG（Post/Redirect/Get）模式。
+- `Response.json j status`、`req.json?`：使用 Lean 內建的 `Lean.Data.Json`。
+
+## WebSocket 廣播（Hub）
+
+```lean
+let hub ← Hub.new
+-- 在 WebSocket 端點中：
+let id ← hub.join ws        -- 加入，回傳 id
+... hub.leave id            -- 離開（請放在 finally 中）
+hub.broadcast "text"        -- 寫入所有連線；寫入失敗的連線會被自動移除
+```
+
+所有寫入都在同一把 `Std.Mutex` 下進行，避免不同執行緒的訊框交錯。廣播會包含發送者自己。
+
 ## 寫一個應用
 
 ```lean
@@ -117,13 +147,32 @@ let pages ← crawl seed (maxPages := 50) {} (sameHost := true) (delayMs := 200)
 - `extractHrefs html`：擷取 `href` 屬性（大小寫不敏感、單引號或雙引號或無引號、`&amp;` 反轉）。
 - 命令列工具：`lake exe crawl <起始網址> [最多頁數] [每頁延遲ms] [是否限同主機 1/0]`
 
+## 範例：留言板（完整的 Web 應用）
+
+`examples/WebApp.lean` 與 `examples/webapp/public/` 示範前後端通訊的完整流程：
+
+| 功能 | 路徑 | 說明 |
+|---|---|---|
+| 靜態前端 | `GET /`、`GET /static/*` | `index.html`、`app.js`、`style.css` |
+| fetch（JSON） | `GET/POST /api/messages` | 讀取列表；以 JSON 送出（201 或 422） |
+| HTML 表單 | `POST /guestbook` | 一般 urlencoded 表單，成功後 303 回到頁面，不需 JavaScript |
+| WebSocket | `/ws` | 連線後收到 `hello`；任何新訊息（REST、表單或 WebSocket）都會即時推播給所有客戶端；客戶端可用 WebSocket 聊天 |
+| 健康檢查 | `GET /api/health` | 回傳目前的 WebSocket 客戶端數 |
+
+前端 `app.js` 同時使用三種機制：fetch 載入與送出資料、WebSocket 即時接收推播（斷線後指數退避重連）、HTML 表單作為無 JavaScript 的備援。
+
+```bash
+./.lake/build/bin/webapp 8080                # 開啟 http://127.0.0.1:8080/
+./.lake/build/bin/webapp 8443 examples/webapp/public chain.pem key.pem   # HTTPS/WSS
+```
+
 ## 測試
 
 ```bash
 sh tests/run_all.sh
 ```
 
-需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`。腳本會依序執行：
+需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。腳本會依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
@@ -131,7 +180,9 @@ sh tests/run_all.sh
 | `test_http.py` | 路由、參數、404/405、1 MB POST、keep-alive pipelining、格式錯誤回 400、HTTP/1.0、URL 解碼 | 10/10 |
 | `test_ws.py` | 握手（由 `websockets` 驗證 Accept 值）、文字/二進位回顯、126 與 127 長度訊框（200 KB）、50 則依序訊息、ping/pong、關閉、20 個並行連線、未知路徑拒絕 | 9/9 |
 | `test_tls.py` | 原生 TLS：以真正的 CA 驗證的 HTTPS、WSS 10 則訊息、300KB 的 HTTPS POST、未信任的憑證被拒絕 | 4/4 |
-| `ClientTest` | client 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 27/27 |
+| `ClientTest` | 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取、萬用字元路由、路徑安全、MIME、表單解析），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 27/27 |
+| `test_webapp.py` | 留言板：靜態檔案與 MIME、404、路徑穿越防護、REST 的 201/422、表單 303、WebSocket hello、REST 寫入的廣播、WebSocket 聊天、客戶端計數 | 18/18 |
+| `e2e_browser.py` | 無頭 Chromium（Playwright）：WebSocket 連線狀態、fetch 送出後即時推播、HTML 表單 PRG、第二個分頁載入既有訊息、雙分頁即時聊天、無 JavaScript 錯誤 | 8/8 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
 
