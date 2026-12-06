@@ -1,6 +1,54 @@
 # Changelog
 
-## v1.2（開發中）
+## v1.3
+
+### 完成
+
+- **持久化的 `MessageStore`**：`MessageStore.file` 以追加式 JSON 行儲存（一則一行），啟動時逐行還原，
+  id 從現有最大值加一繼續。寫入與讀取在同一把 `Std.Mutex` 下進行；不完整或損壞的行會被忽略並在 stderr 警告，
+  不影響其他資料。設定 `LEANWEB_MESSAGES_FILE` 即啟用，未設定時仍是記憶體實作（測試不受影響）。
+- **結構化日誌**：`structuredLogging` 中介層每個 HTTP 請求輸出一行 JSON 到 stdout：
+  `time`（Unix 秒）、`request_id`、`method`、`path`、`status`、`duration_ms`。
+  處理器拋出例外時也會記錄 500 後再交給 `runHandler`。
+- **request id**：沿用客戶端提供的 `x-request-id`，沒有或為空時產生 16 個隨機位元組（32 位十六進位）；
+  一律寫入日誌與回應標頭。
+- **`/metrics`（Prometheus text format 0.0.4）**：
+  `leanweb_requests_total`、`leanweb_responses_total{status}`、
+  `leanweb_request_duration_seconds`（histogram，毫秒桶 1–10000 加上 `+Inf`，sum 以微秒累計）、
+  `leanweb_active_connections`、`leanweb_websocket_clients`。
+  連線數由 `ServerConfig.onActiveConnections` 回呼更新（新增欄位，預設 `none`）；
+  WebSocket 客戶端數由 `/metrics` 處理器向 `Hub` 查詢。指標端點本身也會被計入請求。
+- **設定與環境變數**：`ServerConfig.fromEnv` 可用 `LEANWEB_*` 覆寫所有欄位；`serve` 啟動時印出單行生效設定。
+  `demo` 與 `webapp` 都改用它（命令列先套用，環境變數最後覆寫）。
+- **部署文件**：`doc/deploy.md`，含建置、環境變數表、systemd、Caddy/Nginx、日誌/指標/健康檢查、
+  持久化備份與重啟流程。
+
+### 測試
+
+- `test_observability.py`（18 項）：request id 沿用與產生、JSON 日誌欄位、Prometheus 計數/狀態分佈/
+  直方圖/`+Inf`/gauge、SIGTERM 正常退出、JSON 行持久化、重啟還原、id 續號、損壞行容錯。
+
+### 已知限制
+
+- WebSocket 升級請求不經過 HTTP 中介層，因此沒有結構化日誌、也不計入 HTTP 指標。
+- `/metrics` 會被自己計入請求數與延遲；需在監控端理解。
+- 持久化檔案沒有內建輪替；資料量大時需停機搬移。SQLite 仍在評估。
+- 每次寫入會關閉檔案，但沒有 `fsync`；作業系統斷電時可能遺失最後幾筆（不會產生重複 id）。
+- 同一個資料檔不支援多程序同時寫入。
+- 多程序（例如 systemd socket activation 或多個 worker）尚未支援；指標是每個程序各自一份。
+
+### 相容性
+
+- `ServerConfig` 新增 `onActiveConnections : Option (Nat → IO Unit) := none`，既有建構不受影響。
+- `demo` 的環境變數現在能覆寫所有欄位（先前只有 request/shutdown timeout）。
+- `webapp` 結束時改為 `IO.Process.exit 0`，避免背景執行緒拖住程序。
+
+### 測試總計
+
+- 本機 macOS：206 個 PASS、0 個 FAIL（v1.2 的 188 項加上 `test_observability.py` 的 18 項）。
+  Linux 由 GitHub Actions 驗證。
+
+## v1.2
 
 ### 完成
 

@@ -88,6 +88,11 @@ python3 tests/test_slow_client.py $((WEBAPP_PORT+1))
 python3 tests/test_cors.py $((WEBAPP_PORT+1))
 kill $W 2>/dev/null || true
 
+# v1.3：結構化日誌、request id、/metrics 與持久化留言儲存（腳本自行啟動與重啟伺服器）
+OBS_PORT=18600
+free_port $OBS_PORT
+python3 tests/test_observability.py ./.lake/build/bin/webapp $OBS_PORT
+
 # 分頁測試需要乾淨的伺服器（會建立 210 則留言）
 W=$(start_webapp $((WEBAPP_PORT+3)))
 python3 tests/test_pagination.py $((WEBAPP_PORT+3))

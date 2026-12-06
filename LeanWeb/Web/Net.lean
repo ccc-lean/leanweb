@@ -27,10 +27,45 @@ structure ServerConfig where
   /-- PEM 格式的憑證鏈檔案；與 `tlsKeyFile` 同時設定時啟用 HTTPS/WSS。 -/
   tlsCertFile : String := ""
   tlsKeyFile : String := ""
+  /-- 目前連線數變化時的回呼（用於 `/metrics` 等可觀測性功能）。 -/
+  onActiveConnections : Option (Nat → IO Unit) := none
   deriving Inhabited
 
 namespace ServerConfig
+
 def tlsEnabled (c : ServerConfig) : Bool := !c.tlsCertFile.isEmpty && !c.tlsKeyFile.isEmpty
+
+/-- 所有欄位都能由 `LEANWEB_*` 環境變數覆寫；未設定的欄位沿用 `base`。 -/
+def fromEnv (base : ServerConfig := {}) : IO ServerConfig := do
+  let nat (name : String) (d : Nat) : IO Nat :=
+    return ((← IO.getEnv name).bind String.toNat?).getD d
+  let str (name : String) (d : String) : IO String :=
+    return (← IO.getEnv name).getD d
+  let idleTimeoutMs ← nat "LEANWEB_IDLE_TIMEOUT_MS" base.idleTimeoutMs
+  let wsIdleTimeoutMs ← nat "LEANWEB_WS_IDLE_TIMEOUT_MS" base.wsIdleTimeoutMs
+  let shutdownTimeoutMs ← nat "LEANWEB_SHUTDOWN_TIMEOUT_MS" base.shutdownTimeoutMs
+  let requestTimeoutMs ← nat "LEANWEB_REQUEST_TIMEOUT_MS" base.requestTimeoutMs
+  let wsOutboxLimit ← nat "LEANWEB_WS_OUTBOX_LIMIT" base.wsOutboxLimit
+  let maxConnections ← nat "LEANWEB_MAX_CONNECTIONS" base.maxConnections
+  let tlsCertFile ← str "LEANWEB_TLS_CERT_FILE" base.tlsCertFile
+  let tlsKeyFile ← str "LEANWEB_TLS_KEY_FILE" base.tlsKeyFile
+  return { base with
+    idleTimeoutMs := idleTimeoutMs
+    wsIdleTimeoutMs := wsIdleTimeoutMs
+    shutdownTimeoutMs := shutdownTimeoutMs
+    requestTimeoutMs := requestTimeoutMs
+    wsOutboxLimit := wsOutboxLimit
+    maxConnections := maxConnections
+    tlsCertFile := tlsCertFile
+    tlsKeyFile := tlsKeyFile }
+
+/-- 單行的生效設定摘要（不含回呼）；啟動時印出。 -/
+def describe (c : ServerConfig) : String :=
+  s!"idleTimeoutMs={c.idleTimeoutMs} wsIdleTimeoutMs={c.wsIdleTimeoutMs} \
+     requestTimeoutMs={c.requestTimeoutMs} shutdownTimeoutMs={c.shutdownTimeoutMs} \
+     wsOutboxLimit={c.wsOutboxLimit} maxConnections={c.maxConnections} \
+     tls={if c.tlsEnabled then c.tlsCertFile ++ "," ++ c.tlsKeyFile else "off"}"
+
 end ServerConfig
 
 /-- 一條連線。`tls` 為 some 時，所有收發都經過 Rust（rustls）加解密。 -/
@@ -155,7 +190,12 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
   server.listen 128
   let active ← Std.Mutex.new (0 : Nat)
   let scheme := if config.tlsEnabled then "https/wss" else "http/ws"
-  IO.println s!"[leanweb] listening on {host}:{port} ({scheme}, max connections {config.maxConnections})"
+  let notify (n : Nat) : IO Unit :=
+    match config.onActiveConnections with
+    | some f => try f n catch _ => pure ()
+    | none => pure ()
+  IO.println s!"[leanweb] listening on {host}:{port} ({scheme})"
+  IO.println s!"[leanweb] config: {config.describe}"
   installStopHandler
   -- accept 在專用執行緒中阻塞等待（不做 race 取消，避免「剛接受的連線被丟掉」）
   let _acceptor ← IO.asTask (prio := .dedicated) do
@@ -174,14 +214,15 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
             pure ()
         c.close
         continue
-      let accepted ← active.atomically do
+      let newCount? ← active.atomically do
         let n ← get
         if n >= config.maxConnections then
-          pure false
+          pure none
         else
           set (n + 1)
-          pure true
-      if !accepted then
+          pure (some (n + 1))
+      match newCount? with
+      | none =>
         let c := Conn.plain client
         unless config.tlsEnabled do
           try
@@ -189,7 +230,8 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
           catch _ =>
             pure ()
         c.close
-      else
+      | some n =>
+        notify n
         let _ ← IO.asTask (prio := .dedicated) (do
           try
             let conn ←
@@ -200,7 +242,12 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
             handler conn
           catch e =>
             IO.eprintln s!"[leanweb] connection error: {e}"
-          active.atomically (modify fun n => n - 1))
+          let left ← active.atomically do
+            let n ← get
+            let n := if n == 0 then 0 else n - 1
+            set n
+            pure n
+          notify left)
   -- 主執行緒：等待停止信號
   repeat
     if ← stopRequested then break
@@ -215,6 +262,7 @@ def serve (port : UInt16) (handler : Conn → IO Unit) (config : ServerConfig :=
     IO.sleep 50
   let left ← active.atomically get
   IO.println s!"[leanweb] stopped ({left} connection(s) abandoned)"
+  notify 0
 
 /-- 帶緩衝的串流讀取器：HTTP 與 WebSocket 共用，確保 pipeline 與升級後的殘留資料不會遺失。 -/
 structure Stream where

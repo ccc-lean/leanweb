@@ -67,16 +67,13 @@ def app : App :=
 def main (args : List String) : IO Unit := do
   let nat (i : Nat) (d : Nat) : Nat := ((args.getD i "").toNat?).getD d
   let port := (nat 0 8080).toUInt16
-  let envNat (name : String) (d : Nat) : IO Nat := do
-    return ((← IO.getEnv name).bind String.toNat?).getD d
-  let config : ServerConfig := {
+  let base : ServerConfig := {
     idleTimeoutMs := nat 1 30000
     maxConnections := nat 2 1024
     wsIdleTimeoutMs := nat 3 300000
     tlsCertFile := args.getD 4 ""
-    tlsKeyFile := args.getD 5 ""
-    requestTimeoutMs := ← envNat "LEANWEB_REQUEST_TIMEOUT_MS" 30000
-    shutdownTimeoutMs := ← envNat "LEANWEB_SHUTDOWN_TIMEOUT_MS" 10000 }
+    tlsKeyFile := args.getD 5 "" }
+  let config ← ServerConfig.fromEnv base
   app.run port config
   -- 排空完成（或逾時）後強制結束，避免仍在阻塞的背景執行緒拖住程序
   IO.Process.exit 0

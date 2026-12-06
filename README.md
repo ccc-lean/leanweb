@@ -44,6 +44,40 @@ def main : IO Unit :=
 
 示範程式的參數：`lake exe demo [連接埠] [HTTP 閒置 ms] [最大連線數] [WebSocket 閒置 ms]`。
 
+所有欄位也能用環境變數覆寫（命令列先套用、環境變數最後覆寫）：`LEANWEB_IDLE_TIMEOUT_MS`、
+`LEANWEB_WS_IDLE_TIMEOUT_MS`、`LEANWEB_REQUEST_TIMEOUT_MS`、`LEANWEB_SHUTDOWN_TIMEOUT_MS`、
+`LEANWEB_WS_OUTBOX_LIMIT`、`LEANWEB_MAX_CONNECTIONS`、`LEANWEB_TLS_CERT_FILE`、`LEANWEB_TLS_KEY_FILE`。
+應用程式可用 `ServerConfig.fromEnv base` 取得合併後的設定；`App.run` 啟動時會印出生效設定。
+完整的部署範例（systemd、Caddy、Nginx）見 [`doc/deploy.md`](doc/deploy.md)。
+
+## 可觀測性
+
+```lean
+let metrics ← Metrics.new
+let config : ServerConfig := {
+  (← ServerConfig.fromEnv {}) with
+  onActiveConnections := some metrics.setActiveConnections }
+-- 在路由中：
+|>.get "/metrics" (fun _ => do
+    let ws ← hub.size
+    let body ← Metrics.renderPrometheus metrics ws
+    return Response.bytes body.toUTF8 "text/plain; version=0.0.4; charset=utf-8")
+```
+
+- `structuredLogging (some metrics)` 是中介層：指派／沿用 `x-request-id`、輸出 JSON 日誌、記錄指標，
+  並把 request id 寫進回應標頭。`structuredLogging none` 只做日誌與 request id。
+- `/metrics` 是應用自己掛的路由（框架不強制）；`webapp` 範例已提供，並以 `Hub.size` 填入 WebSocket 客戶端數。
+- WebSocket 升級請求不經過 HTTP 中介層，因此不計入 HTTP 指標，也沒有該行日誌。
+
+## v1.3 新增與變更
+
+- **持久化留言**：設定 `LEANWEB_MESSAGES_FILE` 後，留言以追加式 JSON 行保存，重啟後自動還原、id 續號。
+- **結構化日誌與 request id**：每個 HTTP 請求輸出一行 JSON（`time`、`request_id`、`method`、`path`、
+  `status`、`duration_ms`）；沿用或產生 `x-request-id` 並寫回回應。
+- **Prometheus 指標**：`GET /metrics` 提供請求數、狀態碼分佈、延遲直方圖、目前連線數與 WebSocket 客戶端數。
+- **環境變數設定**：`ServerConfig.fromEnv` 讓所有欄位都能用 `LEANWEB_*` 覆寫，啟動時印出生效設定。
+- **部署文件**：`doc/deploy.md`（systemd、Caddy/Nginx、日誌、指標、備份與重啟流程）。
+
 ## v1.2 新增與變更
 
 - **請求端 chunked**：`Transfer-Encoding: chunked` 的主體會逐段解碼，支援 chunk extension 與 trailer。
@@ -142,10 +176,15 @@ LeanWeb/
 ├── Crypto/SHA1.lean       SHA-1（FIPS 180-4）
 ├── Crypto/Base64.lean     Base64
 ├── Web/Net.lean           Std.Async.TCP 封裝、accept 迴圈、逾時讀取、連線上限、帶緩衝的串流讀取器
-├── Web/Http.lean          HTTP/1.1 請求解析、Response 與序列化、keep-alive
+├── Web/Http.lean          HTTP/1.1 請求解析、Response 與序列化、chunked、keep-alive
 ├── Web/WebSocket.lean     握手、訊框讀寫（遮罩、16/64 位元長度）、分片、控制訊框
+├── Web/Static.lean        靜態檔案、ETag/304、Range
+├── Web/Hub.lean           WebSocket 廣播中心
+├── Web/Observability.lean request id、JSON 日誌、Prometheus 指標
 └── App.lean               路由、中介層、HTTP 分派、連線處理（HTTP ↔ WebSocket 升級）
 examples/Demo.lean         範例應用
+examples/WebApp.lean       留言板範例（持久化、metrics、WebSocket）
+doc/                       CHANGELOG、roadmap、ADR、部署文件
 tests/                     測試（見下方）
 ```
 
@@ -197,13 +236,19 @@ let pages ← crawl seed (maxPages := 50) {} (sameHost := true) (delayMs := 200)
 | HTML 表單 | `POST /guestbook` | 一般 urlencoded 表單，成功後 303 回到頁面，不需 JavaScript |
 | WebSocket | `/ws` | 連線後收到 `hello`；任何新訊息（REST、表單或 WebSocket）都會即時推播給所有客戶端；客戶端可用 WebSocket 聊天 |
 | 健康檢查 | `GET /api/health` | 回傳目前的 WebSocket 客戶端數 |
+| 指標 | `GET /metrics` | Prometheus text format；請求數、狀態碼、延遲直方圖、連線數與 WebSocket 客戶端數 |
 
 前端 `app.js` 同時使用三種機制：fetch 載入與送出資料、WebSocket 即時接收推播（斷線後指數退避重連）、HTML 表單作為無 JavaScript 的備援。
 
 ```bash
 ./.lake/build/bin/webapp 8080                # 開啟 http://127.0.0.1:8080/
 ./.lake/build/bin/webapp 8443 examples/webapp/public chain.pem key.pem   # HTTPS/WSS
+
+# 持久化留言（重啟後還在）；所有 LEANWEB_* 設定同樣適用
+LEANWEB_MESSAGES_FILE=/var/lib/leanweb/messages.jsonl ./.lake/build/bin/webapp 8080
 ```
+
+每個請求會輸出一行 JSON 日誌；`GET /metrics` 可直接用 Prometheus 抓取。部署細節見 [`doc/deploy.md`](doc/deploy.md)。
 
 ## 測試
 
@@ -213,7 +258,7 @@ sh tests/run_all.sh
 
 需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。
 
-GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **188 PASS / 0 FAIL**。腳本依序執行：
+GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **206 PASS / 0 FAIL**。腳本依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
@@ -224,12 +269,13 @@ GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-
 | `test_streaming.py` | chunked 串流輸出、SSE 事件內容與逐段抵達、curl 交叉驗證 | 8/8 |
 | `test_ws.py` | 握手（由 `websockets` 驗證 Accept 值）、文字/二進位回顯、126 與 127 長度訊框（200 KB）、50 則依序訊息、ping/pong、關閉、20 個並行連線、未知路徑拒絕 | 9/9 |
 | `test_tls.py` | 原生 TLS：以真正的 CA 驗證的 HTTPS、WSS 10 則訊息、300KB 的 HTTPS POST、未信任的憑證被拒絕 | 4/4 |
-| `ClientTest` | 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取、萬用字元路由、路徑安全、MIME、表單解析），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 27/27 |
+| `ClientTest` | 單元測試（URL、相對連結、chunked 解碼、回應解析、href 擷取、萬用字元路由、路徑安全、MIME、表單解析），以及對 `chunked_server.py` 的即時測試（chunked、重新導向、POST、無長度、迴圈上限、逾時、大小上限），以及原生 TLS 的 HTTPS | 41/41 |
 | `test_webapp.py` | 留言板：靜態檔案與 MIME、404、路徑穿越防護、REST 的 201/422、表單 303、WebSocket hello、REST 寫入的廣播、WebSocket 聊天、客戶端計數 | 18/18 |
 | `e2e_browser.py` | 無頭 Chromium（Playwright）：WebSocket 連線狀態、fetch 送出後即時推播、HTML 表單 PRG、第二個分頁載入既有訊息、雙分頁即時聊天、無 JavaScript 錯誤 | 8/8 |
 | `test_slow_client.py` | 快客戶端收完 15000 則廣播，慢客戶端因輸出佇列滿被斷開 | 3/3 |
 | `test_cors.py` | CORS 白名單、預檢 204、不允許的來源 403 與不回 ACAO | 6/6 |
 | `test_pagination.py` | 游標分頁走完 210 則、不重複不遺漏、上限截斷與參數驗證 | 11/11 |
+| `test_observability.py` | request id 沿用與產生、JSON 日誌、Prometheus 指標、持久化與重啟還原、損壞行容錯 | 18/18 |
 | `test_lifecycle.py` | 慢速請求被總時限關閉、SIGTERM 排空、排空期間新連線回 503、程序以 0 退出 | 6/6 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
@@ -261,10 +307,12 @@ v1.2 另外評估了 `Std.Http.Protocol.H1` 的解析器（Parsec + `Reader` 狀
 - client 不解壓縮 `gzip`、不處理 cookie、不遵守 `robots.txt`。爬蟲請自行遵守目標網站的規範，並設定適當的 `delayMs`。
 - HTML 只擷取 `href`，不執行 JavaScript，也不處理 `<base>` 標籤。
 - DNS 使用系統解析器，`timeoutMs` 不包含 DNS 解析時間。
-- server 不支援 chunked 傳輸編碼（請求與回應都以 `Content-Length` 為準）。
 - 不支援 HTTP/2。
-- 不做 URL 路徑的百分比解碼以外的正規化，不提供靜態檔案服務。
+- 不做 URL 路徑的百分比解碼以外的正規化（靜態檔案另有 `..`／反斜線／NUL 防護）。
 - WebSocket 的訊息總大小與單一訊框大小有上限（單框 16 MiB），超過會關閉連線。
 - 伺服器預設只監聽 `127.0.0.1`，對外服務時請透過反向代理，或自行修改監聽位址。
-- 逾時是「每次讀取」的閒置逾時，不是整個請求的總時限；大量連線時的記憶體用量沒有另外限制。
+- 有「每次讀取」的閒置逾時與「整個請求」的總時限；但大量連線時的記憶體用量沒有另外限制。
 - 每條連線使用一個 OS 執行緒，連線數很高時（數千條以上）會受到系統執行緒數限制。
+- 沒有內建限流、可信代理（`X-Forwarded-For`）或安全標頭預設值（排在 v1.5）。
+- 重啟時舊程序在排空完成前仍佔用監聽埠，無法零停機；需要等 v1.5 的自有 socket。
+- WebSocket 升級請求沒有結構化日誌與 HTTP 指標；`/metrics` 是每個程序各自一份。

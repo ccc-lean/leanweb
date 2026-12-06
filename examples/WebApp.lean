@@ -15,7 +15,7 @@ structure Message where
   id : Nat
   author : String
   text : String
-  deriving ToJson
+  deriving ToJson, FromJson
 
 /-- 新增留言的請求主體。`deriving FromJson` 自動解析 JSON；缺少欄位或型別錯誤會回 422。 -/
 structure NewMessage where
@@ -56,9 +56,48 @@ def inMemory : IO MessageStore := do
 
 end MessageStore
 
+/-- 追加式 JSON 日誌實作：每則留言一行，重新啟動時逐行還原。
+    若最後一行不完整（例如寫入途中斷電），會被忽略並在 stderr 留下警告。 -/
+def MessageStore.file (path : System.FilePath) : IO MessageStore := do
+  if let some parent := path.parent then
+    if !parent.toString.isEmpty then IO.FS.createDirAll parent
+  let existing ← if ← path.pathExists then IO.FS.readFile path else pure ""
+  let mut msgs : Array Message := #[]
+  let mut nextId := 1
+  for line in existing.splitOn "\n" do
+    let line := trimStr line
+    if line.isEmpty then continue
+    match Json.parse line with
+    | .ok j =>
+      match fromJson? (α := Message) j with
+      | .ok m =>
+        msgs := msgs.push m
+        nextId := max nextId (m.id + 1)
+      | .error e => IO.eprintln s!"[leanweb] ignoring invalid message line ({e}): {line}"
+    | .error e => IO.eprintln s!"[leanweb] ignoring malformed message line ({e}): {line}"
+  let state ← Std.Mutex.new (msgs, nextId)
+  return {
+    add := fun author text => state.atomically do
+      let (ms, n) ← get
+      let m : Message := { id := n, author := author, text := text }
+      IO.FS.withFile path .append fun h => h.putStr (Json.compress (toJson m) ++ "\n")
+      set (ms.push m, n + 1)
+      return m
+    page := fun limit before => state.atomically do
+      let (ms, _) ← get
+      let eligible := match before with
+        | some b => ms.filter (fun (m : Message) => m.id < b)
+        | none => ms
+      let start := if eligible.size > limit then eligible.size - limit else 0
+      return (eligible.extract start eligible.size, start > 0)
+    count := state.atomically do
+      let (ms, _) ← get
+      return ms.size }
+
 structure Store where
   store : MessageStore
   hub : Hub
+  metrics : Metrics
 
 /-- 驗證作者與內容（去除首尾空白後不得為空，且有長度上限）。 -/
 def validate (author text : String) : Except String (String × String) := do
@@ -100,11 +139,6 @@ def parseBefore (raw : Option String) : Except String (Option Nat) :=
     | some n => .ok (some n)
     | none => .error "before must be a number"
 
-def logging : Middleware := fun next ctx => do
-  let r ← next ctx
-  IO.println s!"{ctx.req.method} {ctx.req.path} -> {r.status}"
-  return r
-
 /-- WebSocket 迴圈：收到的文字訊息（JSON {author,text}）會被存入並廣播。 -/
 partial def chatLoop (st : Store) (ws : WSConn) : IO Unit := do
   match ← ws.recv with
@@ -120,9 +154,13 @@ partial def chatLoop (st : Store) (ws : WSConn) : IO Unit := do
 
 def mkApp (st : Store) (publicDir : String) : App :=
   App.empty
-  |>.use logging
+  |>.use (structuredLogging (some st.metrics))
   |>.get "/" (fun c => serveFileConditional (System.FilePath.mk publicDir) c.req "index.html")
   |>.static "/static" publicDir
+  |>.get "/metrics" (fun _ => do
+      let ws ← st.hub.size
+      let body ← Metrics.renderPrometheus st.metrics ws
+      return Response.bytes body.toUTF8 "text/plain; version=0.0.4; charset=utf-8")
   |>.get "/api/health" (fun _ => do
       let n ← st.hub.size
       return Response.json (Json.mkObj [("ok", Lean.toJson true), ("clients", Lean.toJson n)]))
@@ -161,12 +199,25 @@ def mkApp (st : Store) (publicDir : String) : App :=
       finally
         st.hub.leave id)
 
-/-- 用法：webapp [連接埠=8080] [前端目錄=examples/webapp/public] [憑證PEM] [私鑰PEM] -/
+/-- 用法：webapp [連接埠=8080] [前端目錄=examples/webapp/public] [憑證PEM] [私鑰PEM]
+    環境變數：`LEANWEB_*` 可覆寫所有設定；`LEANWEB_MESSAGES_FILE` 設定時改用持久化儲存。 -/
 def main (args : List String) : IO Unit := do
   let port := ((args.headD "8080").toNat?.getD 8080).toUInt16
   let publicDir := args.getD 1 "examples/webapp/public"
+  let metrics ← Metrics.new
+  let messagesFile := (← IO.getEnv "LEANWEB_MESSAGES_FILE").getD ""
+  let store ←
+    if messagesFile.isEmpty then MessageStore.inMemory
+    else MessageStore.file (System.FilePath.mk messagesFile)
   let st : Store := {
-    store := ← MessageStore.inMemory
-    hub := ← Hub.new }
-  let config : ServerConfig := { tlsCertFile := args.getD 2 "", tlsKeyFile := args.getD 3 "" }
+    store := store
+    hub := ← Hub.new
+    metrics := metrics }
+  let base : ServerConfig := { tlsCertFile := args.getD 2 "", tlsKeyFile := args.getD 3 "" }
+  let config : ServerConfig := {
+    (← ServerConfig.fromEnv base) with
+    onActiveConnections := some metrics.setActiveConnections }
+  if !messagesFile.isEmpty then
+    IO.println s!"[leanweb] messages file: {messagesFile}"
   (mkApp st publicDir).run port config
+  IO.Process.exit 0
