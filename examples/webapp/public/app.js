@@ -95,7 +95,7 @@
       out.textContent = '已送出（id ' + data.id + '）';
       form.text.value = '';
     } else {
-      out.textContent = '失敗：' + (data.error || res.status);
+      out.textContent = '失敗：' + ((data.error && data.error.message) || data.error || res.status);
     }
   });
 

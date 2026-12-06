@@ -1,5 +1,6 @@
 namespace LeanWeb
 
+
 /-- 由字元列表組成字串（不使用已棄用的 `String.mk`）。 -/
 def strOfChars (cs : List Char) : String := String.join (cs.map Char.toString)
 
@@ -62,4 +63,10 @@ def urlDecode (s : String) : String := Id.run do
       i := i + 1
   return (String.fromUTF8? out).getD s
 
+/-- 產生 16 個隨機位元組的十六進位 request id。 -/
+def newRequestId : IO String := do
+  let bytes ← IO.getRandomBytes 16
+  return String.join (bytes.toList.map fun b =>
+    let n := b.toNat
+    natToHex (n / 16) ++ natToHex (n % 16))
 end LeanWeb

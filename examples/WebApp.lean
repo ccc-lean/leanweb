@@ -98,6 +98,7 @@ structure Store where
   store : MessageStore
   hub : Hub
   metrics : Metrics
+  session : SessionConfig
 
 /-- 驗證作者與內容（去除首尾空白後不得為空，且有長度上限）。 -/
 def validate (author text : String) : Except String (String × String) := do
@@ -152,22 +153,47 @@ partial def chatLoop (st : Store) (ws : WSConn) : IO Unit := do
     ws.sendText (Json.compress (Json.mkObj [("type", toJson "error"), ("message", toJson "binary frames are not supported")]))
     chatLoop st ws
 
+/-- 留言 API 的 OpenAPI 文件。 -/
+def apiDocs : Array RouteDoc :=
+  #[ { method := "GET", pattern := "/api/messages", op := {
+         summary := some "留言列表（游標分頁）",
+         tags := #["messages"],
+         parameters := #[ { name := "limit", required := false, schema := toJson "integer",
+                            description := some "每頁筆數（1 到 200，預設 50）" },
+                           { name := "before", required := false, schema := toJson "integer",
+                             description := some "游標：只取 id 小於此值的留言" } ],
+         responses := #[ (200, { description := "留言列表",
+                                 schema := some (Json.mkObj [("type", toJson "object"),
+                                   ("properties", Json.mkObj [("items", toJson "array"),
+                                     ("hasMore", toJson "boolean"), ("nextBefore", toJson "integer")])]) }) ] } },
+     { method := "POST", pattern := "/api/messages", op := {
+         summary := some "新增留言",
+         tags := #["messages"],
+         requestBody := some ("application/json", Json.mkObj [("type", toJson "object"),
+           ("required", toJson #["author", "text"]),
+           ("properties", Json.mkObj [("author", toJson "string"), ("text", toJson "string")])]),
+         responses := #[ (201, { description := "已建立，回傳新留言的 id" }),
+                         (422, { description := "輸入驗證失敗（統一錯誤格式）" }) ] } } ]
+
 def mkApp (st : Store) (publicDir : String) : App :=
-  App.empty
-  |>.use (structuredLogging (some st.metrics))
-  |>.get "/" (fun c => serveFileConditional (System.FilePath.mk publicDir) c.req "index.html")
-  |>.static "/static" publicDir
-  |>.get "/metrics" (fun _ => do
-      let ws ← st.hub.size
-      let body ← Metrics.renderPrometheus st.metrics ws
-      return Response.bytes body.toUTF8 "text/plain; version=0.0.4; charset=utf-8")
-  |>.get "/api/health" (fun _ => do
-      let n ← st.hub.size
-      return Response.json (Json.mkObj [("ok", Lean.toJson true), ("clients", Lean.toJson n)]))
-  |>.cors #["http://localhost:3000"]   -- CORS 白名單：前端在另一個來源（例如開發伺服器）時可呼叫 API
-  |>.get "/api/messages" (fun c => do
-      match parseLimit (c.req.queryParam? "limit"), parseBefore (c.req.queryParam? "before") with
-      | .ok limit, .ok before =>
+  let api : App :=
+    App.empty
+    |>.use (structuredLogging (some st.metrics))
+    |>.get "/" (fun c => serveFileConditional (System.FilePath.mk publicDir) c.req "index.html")
+    |>.static "/static" publicDir
+    |>.get "/metrics" (fun _ => do
+        let ws ← st.hub.size
+        let body ← Metrics.renderPrometheus st.metrics ws
+        return Response.bytes body.toUTF8 "text/plain; version=0.0.4; charset=utf-8")
+    |>.get "/api/health" (fun _ => do
+        let n ← st.hub.size
+        return Response.json (Json.mkObj [("ok", Lean.toJson true), ("clients", Lean.toJson n)]))
+    |>.cors #["http://localhost:3000"]   -- CORS 白名單：前端在另一個來源（例如開發伺服器）時可呼叫 API
+    |>.get "/api/messages" (fun c => do
+        let limit ← Ctx.queryOr Nat c "limit" 50
+        if limit == 0 then throwHttpError 422 "invalid_query" "limit must be at least 1"
+        let limit := min limit 200
+        let before ← Ctx.queryOpt Nat c "before"
         let (items, hasMore) ← st.store.page limit before
         -- 下一頁的游標：本頁最舊的留言 id（items 由舊到新，第一筆最舊）
         let nextBefore : Option Nat := if hasMore then items[0]?.map (·.id) else none
@@ -175,32 +201,85 @@ def mkApp (st : Store) (publicDir : String) : App :=
           ("items", Lean.toJson items),
           ("hasMore", Lean.toJson hasMore),
           ("nextBefore", Lean.toJson nextBefore)])
-      | .error e, _ | _, .error e =>
-        return Response.json (Json.mkObj [("error", Lean.toJson e)]) 422)
-  |>.post "/api/messages" (fun c => do
-      match c.req.bodyAs NewMessage >>= fun nm => validate nm.author nm.text with
-      | .error e => return Response.json (Json.mkObj [("error", Lean.toJson e)]) 422
-      | .ok (a, t) =>
-        let m ← addMessage st a t
-        return Response.jsonOf (Json.mkObj [("id", Lean.toJson m.id)]) 201)
-  |>.post "/guestbook" (fun c => do
-      match validate ((c.req.formParam? "author").getD "") ((c.req.formParam? "text").getD "") with
-      | .error e => return Response.html s!"<p>{e}</p><p><a href=\"/#guestbook\">返回</a></p>" 422
-      | .ok (a, t) =>
-        discard <| addMessage st a t
-        return Response.redirect "/#guestbook")
-  |>.ws "/ws" (fun _ ws => do
-      let id ← st.hub.join ws
-      let n ← st.hub.size
-      let count ← st.store.count
-      ws.sendText (Json.compress (Json.mkObj [("type", Lean.toJson "hello"), ("clients", Lean.toJson n), ("count", Lean.toJson count)]))
-      try
-        chatLoop st ws
-      finally
-        st.hub.leave id)
+      )
+    |>.post "/api/messages" (fun c => do
+        let nm ← c.req.requireBody NewMessage
+        match validate nm.author nm.text with
+        | .error e => throwHttpError 422 "invalid_input" e
+        | .ok (a, t) =>
+          let m ← addMessage st a t
+          return Response.jsonOf (Json.mkObj [("id", Lean.toJson m.id)]) 201)
+    |>.post "/guestbook" (fun c => do
+        match validate ((c.req.formParam? "author").getD "") ((c.req.formParam? "text").getD "") with
+        | .error e => throwHttpError 422 "invalid_input" e
+        | .ok (a, t) =>
+          discard <| addMessage st a t
+          return Response.redirect "/#guestbook")
+    |>.ws "/ws" (fun _ ws => do
+        let id ← st.hub.join ws
+        let n ← st.hub.size
+        let count ← st.store.count
+        ws.sendText (Json.compress (Json.mkObj [("type", Lean.toJson "hello"), ("clients", Lean.toJson n), ("count", Lean.toJson count)]))
+        try
+          chatLoop st ws
+        finally
+          st.hub.leave id)
+    -- 路由群組：/api/session 與 /api/session/protected 共用 CSRF 中介層
+    |>.group "/api" (fun g =>
+        g
+        |>.use (csrfProtected st.session)
+        |>.get "/session" (fun c => do
+            let existing ← Session.load st.session c.req
+            let user := match existing with
+              | some j => (j.getObjValAs? String "user").toOption.getD "guest"
+              | none => "guest"
+            let data ← Session.newPayload [("user", toJson user)]
+            let csrf := match data.find? (fun p => p.1 == "_csrf") with
+              | some (_, v) => (v.getStr?.toOption.getD "")
+              | none => ""
+            return ← Session.save st.session data
+              (Response.jsonOf (Json.mkObj [("user", toJson user), ("csrf_token", toJson csrf)])))
+        |>.post "/session/protected" (fun c => do
+            -- CSRF 已由群組中介層驗證
+            let user := match ← Session.load st.session c.req with
+              | some j => (j.getObjValAs? String "user").toOption.getD "anonymous"
+              | none => "anonymous"
+            return Response.jsonOf (Json.mkObj [("ok", Lean.toJson true), ("user", toJson user)]))
+        |>.get "/boom" (fun _ => do
+            -- 測試用：未捕捉的例外應變成統一格式的 500
+            throw (IO.userError "boom")))
+  let base : App :=
+    api
+    |>.get "/openapi.json" (fun _ =>
+        pure (Response.json (openApiJson
+          { title := "leanweb guestbook", version := "1.4.0",
+            description := some "留言板範例 API" } api apiDocs #["http://127.0.0.1:8080"])))
+    |>.get "/docs" (fun _ => pure (OpenApi.ui "/openapi.json"))
+  base
 
 /-- 用法：webapp [連接埠=8080] [前端目錄=examples/webapp/public] [憑證PEM] [私鑰PEM]
     環境變數：`LEANWEB_*` 可覆寫所有設定；`LEANWEB_MESSAGES_FILE` 設定時改用持久化儲存。 -/
+private def hexVal (c : Char) : Option Nat :=
+  match c.toLower with
+  | '0' => some 0 | '1' => some 1 | '2' => some 2 | '3' => some 3 | '4' => some 4
+  | '5' => some 5 | '6' => some 6 | '7' => some 7 | '8' => some 8 | '9' => some 9
+  | 'a' => some 10 | 'b' => some 11 | 'c' => some 12 | 'd' => some 13 | 'e' => some 14 | 'f' => some 15
+  | _ => none
+
+/-- 十六進位字串轉位元組（`LEANWEB_SESSION_SECRET` 用）。 -/
+def hexToBytes? (s : String) : Option ByteArray := Id.run do
+  let cs := s.toList
+  if cs.length % 2 == 1 then return none
+  let mut out := ByteArray.empty
+  let mut i := 0
+  while i + 1 < cs.length + 1 && i < cs.length do
+    match hexVal cs[i]!, hexVal cs[i + 1]! with
+    | some hi, some lo =>
+      out := out.push ((hi * 16 + lo).toUInt8)
+      i := i + 2
+    | _, _ => return none
+  return out
+
 def main (args : List String) : IO Unit := do
   let port := ((args.headD "8080").toNat?.getD 8080).toUInt16
   let publicDir := args.getD 1 "examples/webapp/public"
@@ -209,10 +288,23 @@ def main (args : List String) : IO Unit := do
   let store ←
     if messagesFile.isEmpty then MessageStore.inMemory
     else MessageStore.file (System.FilePath.mk messagesFile)
+  -- session secret：環境變數提供十六進位字串；未設定時每次啟動產生新的（重啟後 session 失效）
+  let secretHex := (← IO.getEnv "LEANWEB_SESSION_SECRET").getD ""
+  let secret ←
+    if secretHex.isEmpty then do
+      IO.eprintln "[leanweb] LEANWEB_SESSION_SECRET not set; using a random per-process secret (sessions reset on restart)"
+      IO.getRandomBytes 32
+    else
+      match hexToBytes? secretHex with
+      | some bs => pure bs
+      | none => do
+        IO.eprintln "[leanweb] LEANWEB_SESSION_SECRET is not valid hex; using a random secret"
+        IO.getRandomBytes 32
   let st : Store := {
     store := store
     hub := ← Hub.new
-    metrics := metrics }
+    metrics := metrics
+    session := { secret := secret } }
   let base : ServerConfig := { tlsCertFile := args.getD 2 "", tlsKeyFile := args.getD 3 "" }
   let config : ServerConfig := {
     (← ServerConfig.fromEnv base) with

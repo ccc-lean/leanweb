@@ -46,7 +46,8 @@ def main : IO Unit :=
 
 所有欄位也能用環境變數覆寫（命令列先套用、環境變數最後覆寫）：`LEANWEB_IDLE_TIMEOUT_MS`、
 `LEANWEB_WS_IDLE_TIMEOUT_MS`、`LEANWEB_REQUEST_TIMEOUT_MS`、`LEANWEB_SHUTDOWN_TIMEOUT_MS`、
-`LEANWEB_WS_OUTBOX_LIMIT`、`LEANWEB_MAX_CONNECTIONS`、`LEANWEB_TLS_CERT_FILE`、`LEANWEB_TLS_KEY_FILE`。
+`LEANWEB_WS_OUTBOX_LIMIT`、`LEANWEB_MAX_CONNECTIONS`、`LEANWEB_TLS_CERT_FILE`、`LEANWEB_TLS_KEY_FILE`；
+`webapp` 另外支援 `LEANWEB_MESSAGES_FILE`（持久化）與 `LEANWEB_SESSION_SECRET`（session 簽章金鑰，hex）。
 應用程式可用 `ServerConfig.fromEnv base` 取得合併後的設定；`App.run` 啟動時會印出生效設定。
 完整的部署範例（systemd、Caddy、Nginx）見 [`doc/deploy.md`](doc/deploy.md)。
 
@@ -68,6 +69,19 @@ let config : ServerConfig := {
   並把 request id 寫進回應標頭。`structuredLogging none` 只做日誌與 request id。
 - `/metrics` 是應用自己掛的路由（框架不強制）；`webapp` 範例已提供，並以 `Hub.size` 填入 WebSocket 客戶端數。
 - WebSocket 升級請求不經過 HTTP 中介層，因此不計入 HTTP 指標，也沒有該行日誌。
+
+## v1.4 新增與變更
+
+- **路由群組**：`app.group "/api" fun g => ...`，前綴可巢狀，群組內的 `use` 只套用到群組內的路由。
+- **型別化參數**：`c.requireQuery Nat "limit"`、`c.queryOpt Nat "before"`、`req.requireBody MyType`；
+  缺少或型別錯誤自動回 422（`FromParam` 支援 `String`/`Nat`/`Int`/`Bool`/`Option α`）。
+- **統一錯誤格式**：所有框架錯誤回 `{"error": {"code", "message", "request_id"}}`；
+  處理器以 `throwHttpError 422 "invalid_input" "..."` 拋出。
+- **OpenAPI**：`openApiJson` 從路由表產生 3.0.3 spec，`OpenApi.ui` 提供 Swagger UI 頁面
+  （`/openapi.json`、`/docs` 已在 `webapp` 範例示範）。
+- **session 與 CSRF**：`Session` 簽章 cookie（HMAC-SHA256）＋ `csrfProtected` 中介層；
+  secret 由 `LEANWEB_SESSION_SECRET`（hex）設定。
+- **破壞性變更**：錯誤回應改為 JSON（見 `CHANGELOG.md`）。
 
 ## v1.3 新增與變更
 
@@ -174,14 +188,18 @@ def main : IO Unit := app.run 8080
 LeanWeb/
 ├── Util.lean              字串工具、findSeq、URL 解碼
 ├── Crypto/SHA1.lean       SHA-1（FIPS 180-4）
-├── Crypto/Base64.lean     Base64
+├── Crypto/SHA256.lean     SHA-256 與 HMAC-SHA256
+├── Crypto/Base64.lean     Base64 與 base64url
 ├── Web/Net.lean           Std.Async.TCP 封裝、accept 迴圈、逾時讀取、連線上限、帶緩衝的串流讀取器
 ├── Web/Http.lean          HTTP/1.1 請求解析、Response 與序列化、chunked、keep-alive
 ├── Web/WebSocket.lean     握手、訊框讀寫（遮罩、16/64 位元長度）、分片、控制訊框
 ├── Web/Static.lean        靜態檔案、ETag/304、Range
 ├── Web/Hub.lean           WebSocket 廣播中心
 ├── Web/Observability.lean request id、JSON 日誌、Prometheus 指標
-└── App.lean               路由、中介層、HTTP 分派、連線處理（HTTP ↔ WebSocket 升級）
+├── Web/Params.lean        型別化 path/query 參數（FromParam）
+├── Web/Session.lean       簽章 cookie session 與 CSRF
+├── Web/OpenApi.lean       OpenAPI spec 產生器與 Swagger UI
+└── App.lean               路由（含群組）、中介層、HTTP 分派、連線處理（HTTP ↔ WebSocket 升級）
 examples/Demo.lean         範例應用
 examples/WebApp.lean       留言板範例（持久化、metrics、WebSocket）
 doc/                       CHANGELOG、roadmap、ADR、部署文件
@@ -237,6 +255,8 @@ let pages ← crawl seed (maxPages := 50) {} (sameHost := true) (delayMs := 200)
 | WebSocket | `/ws` | 連線後收到 `hello`；任何新訊息（REST、表單或 WebSocket）都會即時推播給所有客戶端；客戶端可用 WebSocket 聊天 |
 | 健康檢查 | `GET /api/health` | 回傳目前的 WebSocket 客戶端數 |
 | 指標 | `GET /metrics` | Prometheus text format；請求數、狀態碼、延遲直方圖、連線數與 WebSocket 客戶端數 |
+| API 文件 | `GET /openapi.json`、`GET /docs` | OpenAPI 3.0 spec 與 Swagger UI |
+| Session 示範 | `GET /api/session`、`POST /api/session/protected` | 簽章 cookie session；修改請求需要 `x-csrf-token`（CSRF） |
 
 前端 `app.js` 同時使用三種機制：fetch 載入與送出資料、WebSocket 即時接收推播（斷線後指數退避重連）、HTML 表單作為無 JavaScript 的備援。
 
@@ -258,7 +278,7 @@ sh tests/run_all.sh
 
 需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。
 
-GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **206 PASS / 0 FAIL**。腳本依序執行：
+GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **238 PASS / 0 FAIL**。腳本依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
@@ -276,6 +296,8 @@ GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-
 | `test_cors.py` | CORS 白名單、預檢 204、不允許的來源 403 與不回 ACAO | 6/6 |
 | `test_pagination.py` | 游標分頁走完 210 則、不重複不遺漏、上限截斷與參數驗證 | 11/11 |
 | `test_observability.py` | request id 沿用與產生、JSON 日誌、Prometheus 指標、持久化與重啟還原、損壞行容錯 | 18/18 |
+| `test_v14.py` | 統一錯誤格式（404/405/500 與 request id 一致性）、typed 參數 422、OpenAPI spec 與 Swagger UI、路由群組 | 19/19 |
+| `test_session.py` | session cookie 屬性、HMAC 簽章驗證、CSRF 四種結果、竄改／偽造過期／垃圾 cookie | 13/13 |
 | `test_lifecycle.py` | 慢速請求被總時限關閉、SIGTERM 排空、排空期間新連線回 503、程序以 0 退出 | 6/6 |
 | `test_crawl.py` | 爬蟲端到端：頁數上限、BFS 順序、同源限制、片段去除、無重複 | 8/8 |
 | `test_limits.py` | 閒置連線與只送一半的請求會在逾時後關閉、正常 keep-alive 不受影響、連線上限回 503、釋放名額後可再連線、WebSocket 閒置關閉、持續活動的 WebSocket 不中斷 | 7/7 |
@@ -316,3 +338,5 @@ v1.2 另外評估了 `Std.Http.Protocol.H1` 的解析器（Parsec + `Reader` 狀
 - 沒有內建限流、可信代理（`X-Forwarded-For`）或安全標頭預設值（排在 v1.5）。
 - 重啟時舊程序在排空完成前仍佔用監聽埠，無法零停機；需要等 v1.5 的自有 socket。
 - WebSocket 升級請求沒有結構化日誌與 HTTP 指標；`/metrics` 是每個程序各自一份。
+- session 是無狀態的簽章 cookie：資料都在 cookie 裡（有大小限制），伺服器端無法主動撤銷單一 session。
+- Swagger UI 頁面從 CDN 載入 swagger-ui；離線環境會顯示空白頁（spec 本身不受影響）。

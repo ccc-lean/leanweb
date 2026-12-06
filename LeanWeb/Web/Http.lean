@@ -10,11 +10,25 @@ structure Request where
   version : String
   headers : Array (String × String)
   body : ByteArray
+  /-- 由分派層指派／沿用的 request id（`x-request-id`）。 -/
+  requestId : String := ""
 
 namespace Request
 
 def header? (r : Request) (name : String) : Option String :=
   (r.headers.find? (fun p => p.1 == name.toLower)).map (·.2)
+
+/-- 解析 `Cookie` 標頭（值不做 URL 解碼）。 -/
+def cookies (r : Request) : List (String × String) :=
+  ((r.header? "cookie").getD "").splitOn ";"
+    |>.filterMap fun kv =>
+      match kv.splitOn "=" with
+      | [] => none
+      | k :: vs => if trimStr k == "" then none else some (trimStr k, trimStr ("=".intercalate vs))
+
+/-- 取得單一 cookie 的值。 -/
+def cookie? (r : Request) (name : String) : Option String :=
+  (r.cookies.find? (·.1 == name)).map (·.2)
 
 /-- 查詢字串參數（`?a=1&b=2`）。 -/
 def queryParam? (r : Request) (name : String) : Option String :=
@@ -108,6 +122,11 @@ def redirect (location : String) (status : Nat := 303) : Response :=
 
 def withHeader (r : Response) (name value : String) : Response :=
   { r with headers := r.headers.push (name, value) }
+
+/-- 設定標頭：取代同名（不分大小寫）既有值，而非附加。 -/
+def setHeader (r : Response) (name value : String) : Response :=
+  let lowered := name.toLower
+  { r with headers := r.headers.filter (fun p => p.1.toLower != lowered) ++ #[(lowered, value)] }
 
 /-- 序列化為 HTTP/1.1 位元組，自動加上 Content-Length 與 Connection 標頭。 -/
 def serialize (r : Response) (keepAlive : Bool) : ByteArray :=

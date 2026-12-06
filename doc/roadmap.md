@@ -1,6 +1,6 @@
 # leanweb 路線圖
 
-更新時點：v1.3 完成。每個版本完成後更新本文件，記錄已完成與未完成項目。
+更新時點：v1.4 完成。每個版本完成後更新本文件，記錄已完成與未完成項目。
 
 ## 版本狀態
 
@@ -9,8 +9,8 @@
 | v1.0 | 完成 | 本機測試 |
 | v1.1 | 完成 | 本機測試 |
 | v1.2 | 完成 | 188 checks；本機 macOS 全綠，已 commit |
-| v1.3 | 完成 | 206 checks；本機 macOS 全綠，待 push 後由 CI 驗證 Linux |
-| v1.4 | 未開始 | — |
+| v1.3 | 完成 | 206 checks |
+| v1.4 | 完成 | 238 checks；本機 macOS 全綠 |
 | v1.5 | 未開始 | — |
 | v1.6 | 未開始 | — |
 
@@ -50,6 +50,18 @@
 - [x] 部署文件：systemd、Caddy、Nginx、日誌、指標、備份、重啟流程
 - [x] `test_observability.py`（18 項）
 
+### v1.4
+
+- [x] 路由群組與前綴（可巢狀；群組中介層只套用到群組內路由）
+- [x] 型別化 path／query 參數（`FromParam`，缺少或型別錯誤自動 422）
+- [x] 統一錯誤格式 `{"error": {"code", "message", "request_id"}}`（含 `throwHttpError`）
+- [x] OpenAPI 3.0 產生器與 Swagger UI 頁面（路徑參數自動轉換）
+- [x] Cookie session（簽章 cookie，HMAC-SHA256，SHA-256 以 RFC 向量驗證）
+- [x] CSRF 中介層（`x-csrf-token` 或 `_csrf` 表單欄位）
+- [x] request id 貫穿全域（標頭、日誌、錯誤內容一致）
+- [x] `test_v14.py`（19 項）、`test_session.py`（13 項）、`CryptoTest` 的 SHA-256/HMAC 向量
+- [x] 部署文件補上 `LEANWEB_SESSION_SECRET` 的產生與輪替說明
+
 ### 橫向工作
 
 - [x] Mac 與 Linux 的 CI（GitHub Actions）
@@ -58,15 +70,6 @@
 - [x] 測試使用獨立埠並在啟動前確認可用
 
 ## 未完成
-
-### v1.4：框架的開發體驗
-
-- [ ] 路由群組與前綴（`app.group "/api/v1"`，群組共用中介層）
-- [ ] 型別化的 path／query 參數 extractor（錯誤自動 422）
-- [ ] 統一的錯誤格式 `{"error": {"code", "message", "request_id"}}`
-- [ ] 應用狀態注入（取代閉包傳遞的 typed state）
-- [ ] 從路由與 `deriving` 型別產生 OpenAPI，附 Swagger UI
-- [ ] Cookie、session、CSRF（簽章 cookie 用 HMAC-SHA256，以 Python `hmac` 交叉驗證）
 
 ### v1.5：安全與網路
 
@@ -90,6 +93,8 @@
 - [ ] 寫入的 `fsync`／耐久性選項（目前依賴關檔，斷電可能遺失最後幾筆）
 - [ ] WebSocket 升級請求的結構化日誌與指標
 - [ ] 多程序／worker 模式（目前指標是每個程序一份）
+- [ ] session 的伺服器端撤銷／雙金鑰輪替（目前為無狀態簽章 cookie）
+- [ ] 應用狀態注入（typed state 取代閉包傳遞）
 - [ ] HTTP/2（暫不排入；等有 gRPC 或瀏覽器多路復用需求再評估 Rust `h2`）
 - [ ] 憑證熱更新（目前需重啟）
 

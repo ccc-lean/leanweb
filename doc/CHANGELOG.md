@@ -1,5 +1,55 @@
 # Changelog
 
+## v1.4
+
+### 完成
+
+- **路由群組**：`app.group "/api" fun g => ...`。群組內註冊的路由會加上前綴（可巢狀），
+  群組內以 `use` 註冊的中介層只套用到這些路由（全域中介層在外層）；群組中介層不套用到 WebSocket 端點。
+- **型別化參數**：`FromParam` 型別類別（`String`、`Nat`、`Int`、`Bool`、`Option α`）。
+  `Ctx.requireParam` / `requireQuery`（缺少或型別錯誤回 422）、`Ctx.queryOpt` / `queryOr`；
+  `Request.requireBody` 解析 JSON 主體，格式錯誤回 422。
+- **統一的錯誤格式**：所有框架產生的錯誤（404、405、CORS 403、解析錯誤、500、typed params、驗證失敗）
+  都是 `{"error": {"code": "...", "message": "...", "request_id": "..."}}`。
+  處理器可用 `throwHttpError status code message` 拋出預期中的錯誤（自動轉成此格式）。
+  404/405/預檢回應現在也會經過全域中介層（會記錄日誌與計入指標）。
+- **request id 貫穿全域**：`dispatchHTTP` 統一指派／沿用 `x-request-id`，寫入 `req.requestId`、
+  每個回應標頭與所有錯誤內容；structured log 與錯誤 body 的 id 必定一致。
+- **OpenAPI 3.0 文件**：`openApiJson` 從路由表產生 spec（路徑參數自動轉 `{name}`），
+  搭配 `RouteDoc` 補上摘要、查詢參數、request body 與回應結構；`OpenApi.ui` 提供 Swagger UI 頁面
+  （CDN 載入 swagger-ui 5）。`webapp` 範例新增 `/openapi.json` 與 `/docs`。
+- **簽章 cookie session 與 CSRF**：
+  - `SessionConfig` + `Session.encode/load/save/clear/newPayload`：無狀態 session，
+    cookie 值為 `base64url(payload).base64url(HMAC-SHA256(secret, payloadB64))`（RSA 4648 urlsafe），
+    內含 `_exp`（過期）與 `_csrf`；驗證失敗或過期視同沒有 session。`HttpOnly`、`SameSite=Lax`，`Secure` 可設定。
+  - `csrfProtected` 中介層：對 POST/PUT/PATCH/DELETE 要求有效 session，並比對
+    `x-csrf-token` 標頭或 `_csrf` 表單欄位；無 session、無 token、token 不符分別回 403。
+  - secret 由 `LEANWEB_SESSION_SECRET`（hex）提供；未設定時每次啟動隨機產生（重啟後 session 失效）並印警告。
+- **SHA-256 與 HMAC-SHA256**（純 Lean，FIPS 180-4 / RFC 2104）：`CryptoTest` 以 RFC 向量自我檢查，
+  不符時以非零結束。Base64 新增 URL-safe 編解碼。
+
+### 測試
+
+- `test_v14.py`（19 項）：統一錯誤（404/405/500 的 code、message、request_id、標頭一致性）、
+  typed query 參數的 422、OpenAPI spec 結構（info、路徑、參數、request body、回應碼）、Swagger UI 頁面、群組路由。
+- `test_session.py`（13 項）：cookie 屬性、以 Python `hmac` 驗證簽章、CSRF 的四種結果、
+  竄改 cookie、以同一把 secret 偽造的過期 cookie、垃圾 cookie 不會 500。
+- `CryptoTest`：SHA-256（3 個向量）、HMAC-SHA256（2 個向量，含超過 64 位元組的金鑰）、base64url 往返。
+
+### 相容性（有破壞性變更）
+
+- **錯誤回應改為 JSON**：404/405/CORS 403/500 與解析錯誤不再回純文字。只檢查狀態碼的程式不受影響；
+  解析錯誤 body 或顯示 `data.error` 的前端需要改讀 `data.error.message`（範例前端已更新）。
+- `Route` 建構子新增 `middlewares` 欄位；直接建構 `Route.http/.ws` 的程式需要補 `#[]`。
+  `App.get/.post/...`、`App.ws`、`App.use` 的使用方式不變。
+- 422 的錯誤 body 從 `{"error": "訊息"}` 改為統一格式（`error` 變成物件）。
+- `webapp` 的 `/api/messages?limit=0` 維持 422；`limit>200` 仍截為 200。
+
+### 測試總計
+
+- 本機 macOS：238 個 PASS、0 個 FAIL（v1.3 的 206 項加上 v1.4 的 32 項）。
+  Linux 由 GitHub Actions 驗證。
+
 ## v1.3
 
 ### 完成
@@ -45,7 +95,7 @@
 
 ### 測試總計
 
-- 本機 macOS：206 個 PASS、0 個 FAIL（v1.2 的 188 項加上 `test_observability.py` 的 18 項）。
+- 本機 macOS：206（v1.3） 個 PASS、0 個 FAIL（v1.2 的 188 項加上 `test_observability.py` 的 18 項）。
   Linux 由 GitHub Actions 驗證。
 
 ## v1.2
@@ -112,7 +162,7 @@
 - 本機 macOS：188 個 PASS、0 個 FAIL（含 33 個解析器案例、23 個靜態檔案、
   8 個串流、41 個 ClientTest）。Linux 由 GitHub Actions 驗證。
 
-## v1.1（開發中）
+## v1.1
 
 v1.1 的目標是補上 v1.0 中影響上線的缺陷，並讓每項改動都有對應的測試。
 

@@ -36,6 +36,7 @@ cp -r examples/webapp/public /opt/leanweb/public
 | `LEANWEB_TLS_CERT_FILE` | 空 | PEM 憑證鏈（葉憑證在前） |
 | `LEANWEB_TLS_KEY_FILE` | 空 | PEM 私鑰；與憑證同時設定時啟用 HTTPS/WSS |
 | `LEANWEB_MESSAGES_FILE` | 空 | 留言板持久化檔案（追加式 JSON 行）；空表示只存在記憶體 |
+| `LEANWEB_SESSION_SECRET` | 空 | session 簽章金鑰（hex，建議 32 位元組）；未設定時每次啟動隨機產生，重啟後所有 session 失效 |
 
 若由反向代理 termination TLS（建議），不需要設定 `LEANWEB_TLS_*`。
 
@@ -200,6 +201,17 @@ sudo systemctl restart leanweb
 
 目前舊程序在排空完成前仍佔用監聽埠，所以無法做到零停機重啟；要真正做到無 downtime，
 需要等 v1.5 的自有監聽 socket（由舊程序把 fd 傳給新程序）。
+
+## Session 金鑰
+
+簽章 cookie 的 session 需要穩定的 `LEANWEB_SESSION_SECRET`，否則每次重啟都會讓使用者重新登入：
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+把輸出放進 systemd 的 `Environment=` 或 `EnvironmentFile`，不要放進 repo。輪替金鑰會讓所有現有
+session 失效（使用者需重新取得 cookie）；目前不支援雙金鑰驗證期。
 
 ## 檢查清單
 

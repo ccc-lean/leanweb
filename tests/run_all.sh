@@ -93,6 +93,22 @@ OBS_PORT=18600
 free_port $OBS_PORT
 python3 tests/test_observability.py ./.lake/build/bin/webapp $OBS_PORT
 
+# v1.4：路由群組、型別化參數、統一錯誤格式、OpenAPI、session/CSRF
+# （每個測試使用獨立埠的 webapp；session secret 固定，讓測試能驗證簽章與偽造過期 cookie）
+V14_PORT=$((WEBAPP_PORT+5))
+free_port $V14_PORT
+./.lake/build/bin/webapp $V14_PORT > /tmp/leanweb-webapp-v14.log 2>&1 &
+V14_SERVER=$!
+sleep 4
+python3 tests/test_v14.py $V14_PORT
+V14S_PORT=$((WEBAPP_PORT+6))
+free_port $V14S_PORT
+LEANWEB_SESSION_SECRET=00112233445566778899aabbccddeeff ./.lake/build/bin/webapp $V14S_PORT > /tmp/leanweb-webapp-session.log 2>&1 &
+V14S_SERVER=$!
+sleep 4
+LEANWEB_SESSION_SECRET=00112233445566778899aabbccddeeff python3 tests/test_session.py $V14S_PORT
+kill $V14_SERVER $V14S_SERVER 2>/dev/null || true
+
 # 分頁測試需要乾淨的伺服器（會建立 210 則留言）
 W=$(start_webapp $((WEBAPP_PORT+3)))
 python3 tests/test_pagination.py $((WEBAPP_PORT+3))

@@ -10,13 +10,6 @@ open Lean
 
 namespace LeanWeb
 
-/-- 產生 16 個隨機位元組的十六進位 request id。 -/
-def newRequestId : IO String := do
-  let bytes ← IO.getRandomBytes 16
-  return String.join (bytes.toList.map fun b =>
-    let n := b.toNat
-    natToHex (n / 16) ++ natToHex (n % 16))
-
 /-- 延遲直方圖的毫秒上界；最後一個桶為 `+Inf`。 -/
 def latencyBucketsMs : Array Nat := #[1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
 
@@ -103,11 +96,12 @@ def renderPrometheus (m : Metrics) (wsClients : Nat) : IO String := do
 
 end Metrics
 
-/-- 結構化日誌中介層：為每個請求指派／沿用 request id、記錄 JSON 日誌與指標，
-    並在回應加上 `x-request-id`。 -/
+/-- 結構化日誌中介層：記錄 JSON 日誌（使用 dispatchHTTP 指派的 request id）與指標。 -/
 def structuredLogging (metrics : Option Metrics) : Middleware := fun next ctx => do
-  let provided := trimStr ((ctx.req.header? "x-request-id").getD "")
-  let id ← if provided.isEmpty then newRequestId else pure provided
+  -- request id 由 dispatchHTTP 指派（req.requestId）；直接呼叫時才就地產生
+  let id ←
+    if ctx.req.requestId.isEmpty then newRequestId
+    else pure ctx.req.requestId
   let t0 ← IO.monoNanosNow
   let recordAndLog (status : Nat) : IO Unit := do
     let t1 ← IO.monoNanosNow

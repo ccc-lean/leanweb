@@ -1,4 +1,5 @@
 import LeanWeb.Web.WebSocket
+import LeanWeb.Web.Json
 
 namespace LeanWeb
 
@@ -20,8 +21,18 @@ abbrev Middleware := Handler → Handler
 
 /-- 路由：HTTP 端點或 WebSocket 端點。 -/
 inductive Route where
-  | http (method : String) (pattern : List String) (h : Handler)
-  | ws (pattern : List String) (h : WSHandler)
+  | http (method : String) (pattern : List String) (middlewares : Array Middleware) (h : Handler)
+  | ws (pattern : List String) (middlewares : Array Middleware) (h : WSHandler)
+
+private def Route.addMiddlewares (r : Route) (ms : Array Middleware) : Route :=
+  match r with
+  | .http m pat old h => .http m pat (ms ++ old) h
+  | .ws pat old h => .ws pat (ms ++ old) h
+
+private def Route.prependSegs (r : Route) (segs : List String) : Route :=
+  match r with
+  | .http m pat ms h => .http m (segs ++ pat) ms h
+  | .ws pat ms h => .ws (segs ++ pat) ms h
 
 def parsePattern (p : String) : List String :=
   (p.splitOn "/").filter (!·.isEmpty)
@@ -54,7 +65,7 @@ namespace App
 def empty : App := {}
 
 def addRoute (app : App) (method pat : String) (h : Handler) : App :=
-  { app with routes := app.routes.push (.http method (parsePattern pat) h) }
+  { app with routes := app.routes.push (.http method (parsePattern pat) #[] h) }
 
 def get (app : App) (pat : String) (h : Handler) : App := app.addRoute "GET" pat h
 def post (app : App) (pat : String) (h : Handler) : App := app.addRoute "POST" pat h
@@ -62,7 +73,17 @@ def put (app : App) (pat : String) (h : Handler) : App := app.addRoute "PUT" pat
 def delete (app : App) (pat : String) (h : Handler) : App := app.addRoute "DELETE" pat h
 
 def ws (app : App) (pat : String) (h : WSHandler) : App :=
-  { app with routes := app.routes.push (.ws (parsePattern pat) h) }
+  { app with routes := app.routes.push (.ws (parsePattern pat) #[] h) }
+
+/-- 路由群組：`build` 收到一個空的子應用，其中註冊的路由會加上 `prefix`，
+    並且 `build` 內以 `use` 註冊的中介層只套用到這些路由（可巢狀）。
+    群組中介層套在全域中介層之內（全域在外層），且不會套用到 WebSocket 端點。 -/
+def group (app : App) (pre : String) (build : App → App) : App :=
+  let sub := build App.empty
+  let segs := parsePattern pre
+  let routes := sub.routes.map fun r =>
+    Route.prependSegs (Route.addMiddlewares r sub.middlewares) segs
+  { app with routes := app.routes ++ routes }
 
 /-- 啟用 CORS：自動處理預檢請求（OPTIONS），並在回應加上 Access-Control-Allow-Origin。 -/
 def cors (app : App) (origins : Array String) : App :=
@@ -77,35 +98,48 @@ end App
 def applyMiddleware (app : App) (h : Handler) : Handler :=
   app.middlewares.foldr (fun m acc => m acc) h
 
-/-- 執行 HTTP 處理器；未捕捉的例外轉為 500。 -/
+/-- 執行 HTTP 處理器；`throwHttpError` 轉成統一格式的 JSON 錯誤，其餘例外轉為 500。 -/
 def runHandler (h : Handler) (ctx : Ctx) : IO Response := do
   try
     h ctx
   catch e =>
-    IO.eprintln s!"[leanweb] handler error: {e}"
-    return Response.text "500 Internal Server Error" 500
+    match parseHttpError e.toString with
+    | some (status, code, message) =>
+      return Response.error ctx.req.requestId status code message
+    | none =>
+      IO.eprintln s!"[leanweb] handler error: {e}"
+      return Response.error ctx.req.requestId 500 (errorCodeOf 500) "Internal Server Error"
 
 /-- 來源是否被允許（CORS）。 -/
 def corsAllowed (origins : Array String) (origin : String) : Bool :=
   origins.contains "*" || origins.contains origin
 
-/-- 依路由分派 HTTP 請求：404 找不到路徑，405 方法不符。 -/
+/-- 依路由分派 HTTP 請求：404 找不到路徑，405 方法不符（錯誤也經過全域中介層）。 -/
 def dispatchRoutes (app : App) (req : Request) : IO Response := do
   let segs := parsePattern req.path
   let mut allowed : Array String := #[]
   for r in app.routes do
-    if let .http m pat h := r then
+    if let .http m pat ms h := r then
       if let some params := matchPattern pat segs then
         if m == req.method then
-          return ← runHandler (applyMiddleware app h) { req := req, params := params }
+          let wrapped := applyMiddleware app (ms.foldr (fun m acc => m acc) h)
+          return ← runHandler wrapped { req := req, params := params }
         allowed := allowed.push m
+  let routeHandler (resp : Response) : Handler := fun _ => pure resp
   if allowed.size > 0 then
-    return (Response.text "405 Method Not Allowed" 405).withHeader "allow" (", ".intercalate allowed.toList)
-  return Response.text "404 Not Found" 404
+    let resp := (Response.error req.requestId 405 (errorCodeOf 405) "Method Not Allowed")
+      |>.withHeader "allow" (", ".intercalate allowed.toList)
+    return ← runHandler (applyMiddleware app (routeHandler resp)) { req := req, params := [] }
+  return ← runHandler (applyMiddleware app (routeHandler
+    (Response.error req.requestId 404 (errorCodeOf 404) "Not Found"))) { req := req, params := [] }
 
-/-- 完整的 HTTP 分派：CORS 預檢與回應標頭，其餘交給路由。 -/
-def dispatchHTTP (app : App) (req : Request) : IO Response := do
-  match app.corsOrigins with
+/-- 完整的 HTTP 分派：指派 request id、CORS 預檢與回應標頭，其餘交給路由。
+    所有回應都會帶 `x-request-id`。 -/
+def dispatchHTTP (app : App) (req0 : Request) : IO Response := do
+  let id := trimStr ((req0.header? "x-request-id").getD "")
+  let id ← if id.isEmpty then newRequestId else pure id
+  let req := { req0 with requestId := id }
+  let resp ← match app.corsOrigins with
   | none => dispatchRoutes app req
   | some origins =>
     let origin := (req.header? "origin").getD ""
@@ -115,24 +149,28 @@ def dispatchHTTP (app : App) (req : Request) : IO Response := do
     -- 預檢請求：OPTIONS + Access-Control-Request-Method
     if req.method == "OPTIONS" && (req.header? "access-control-request-method").isSome then
       if !allowed then
-        return Response.text "403 CORS origin not allowed" 403
-      let reqHeaders := (req.header? "access-control-request-headers").getD "content-type"
-      return { status := 204
+        pure (Response.error id 403 "cors_origin_not_allowed" "CORS origin not allowed")
+      else
+        let reqHeaders := (req.header? "access-control-request-headers").getD "content-type"
+        pure { status := 204
                headers := #[("access-control-allow-origin", allowOrigin),
                              ("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS"),
                              ("access-control-allow-headers", reqHeaders),
                              ("access-control-max-age", "600"), vary] }
-    let resp ← dispatchRoutes app req
-    if allowed then
-      return (resp.withHeader "access-control-allow-origin" allowOrigin).withHeader vary.1 vary.2
-    return resp
+    else
+      let resp ← dispatchRoutes app req
+      if allowed then
+        pure ((resp.withHeader "access-control-allow-origin" allowOrigin).withHeader vary.1 vary.2)
+      else
+        pure resp
+  return resp.setHeader "x-request-id" id
 
 /-- 找出與路徑相符的 WebSocket 端點。 -/
 def findWS (app : App) (path : String) : Option (List (String × String) × WSHandler) :=
   let segs := parsePattern path
   app.routes.findSome? fun r =>
     match r with
-    | .ws pat h => (matchPattern pat segs).map fun ps => (ps, h)
+    | .ws pat _ h => (matchPattern pat segs).map fun ps => (ps, h)
     | _ => none
 
 /-- WebSocket 的寫入迴圈：從佇列取出訊框送出；寫入失敗或佇列關閉時結束並關閉佇列。 -/
@@ -162,7 +200,10 @@ def handleConn (app : App) (config : ServerConfig) (conn : Conn) : IO Unit := do
         let msg := e.toString
         let status := ((strOfChars (msg.toList.take 3)).toNat?).getD 400
         IO.eprintln s!"[leanweb] bad request ({status}): {msg}"
-        conn.send ((Response.text (statusReason status) status).serialize false)
+        let id ← newRequestId
+        let resp := (Response.error id status (errorCodeOf status) (statusReason status))
+          |>.setHeader "x-request-id" id
+        conn.send (resp.serialize false)
         pure none
       s.setDeadline 0
       match reqOpt with
