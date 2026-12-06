@@ -73,6 +73,7 @@
 ### 橫向工作
 
 - [x] Mac 與 Linux 的 CI（GitHub Actions）
+- [x] CD：打 `v*` tag 時自動建置各平台執行檔、煙霧測試並發布 GitHub Release（`release.yml`）
 - [x] `lean-toolchain` 固定在 4.36.0
 - [x] CHANGELOG 隨版本更新
 - [x] 測試使用獨立埠並在啟動前確認可用

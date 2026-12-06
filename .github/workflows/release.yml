@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache elan / Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
+          restore-keys: |
+            elan-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install elan
+        shell: bash
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: tls/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tls/Cargo.lock', 'tls/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build
+        run: sh tls/build.sh && lake build demo crawl webapp
+
+      - name: Smoke test (server starts and answers HTTP)
+        shell: bash
+        run: |
+          PORT=18099
+          ./.lake/build/bin/demo "$PORT" > /tmp/demo-smoke.log 2>&1 &
+          DEMO=$!
+          trap 'kill $DEMO 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:$PORT/hello/smoke" | grep -q "hello, smoke"; then
+              echo "smoke ok"; exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not answer"; cat /tmp/demo-smoke.log; exit 1
+
+      - name: Package
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          OS="$(uname -s | tr '[:upper:]' '[:lower:]')"   # linux / darwin
+          ARCH="$(uname -m)"                              # x86_64 / arm64
+          NAME="leanweb-${VER}-${OS}-${ARCH}"
+          mkdir -p "dist/${NAME}/bin" "dist/${NAME}/public"
+          cp .lake/build/bin/demo .lake/build/bin/crawl .lake/build/bin/webapp "dist/${NAME}/bin/"
+          cp -r examples/webapp/public/. "dist/${NAME}/public/"
+          cp README.md LICENSE doc/deploy.md "dist/${NAME}/" 2>/dev/null || true
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          rm -rf "dist/${NAME}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+          fi
+          ls -la dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: cat dist/*.sha256 > dist/SHA256SUMS && cat dist/SHA256SUMS
+
+      - name: Create release and upload files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+                 --title "leanweb $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber

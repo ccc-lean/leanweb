@@ -1,5 +1,7 @@
 # leanweb
 
+[![CI](https://github.com/ccc-lean/leanweb/actions/workflows/ci.yml/badge.svg)](https://github.com/ccc-lean/leanweb/actions/workflows/ci.yml)
+
 以 Lean 4 撰寫的 Web 框架，分為兩部分：
 
 - **server**（`LeanWeb.App`、`LeanWeb.Web.*`）：HTTP/1.1、WebSocket（RFC 6455），以及 HTTPS/WSS。
@@ -288,7 +290,20 @@ sh tests/run_all.sh
 
 需要 Rust（cargo）、cc、`pip install websockets` 與 `openssl`；瀏覽器端到端測試另需 `pip install playwright` 與 `playwright install chromium`（沒有時會跳過並提示）。
 
-GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **254 PASS / 0 FAIL**。腳本依序執行：
+## CI/CD
+
+| Workflow | 觸發 | 內容 |
+|---|---|---|
+| `ci.yml` | push 到 main、所有 PR | Ubuntu 與 macOS 各跑一次 `run_all.sh`（建置 TLS、Lean、全套測試） |
+| `release.yml` | push `v*` tag | 兩個平台建置 demo／crawl／webapp，煙霧測試（啟動伺服器、curl 驗證回應），打包 `leanweb-<版本>-<OS>-<架構>.tar.gz`（含執行檔、留言板前端、部署文件）與 SHA256SUMS，發布到 GitHub Release |
+
+發布流程：
+
+```bash
+git tag v1.5 && git push origin v1.5   # 之後由 release.yml 自動建置與發布
+```
+
+原始的 GitHub Actions（`.github/workflows/ci.yml`）會在 `ubuntu-latest` 與 `macos-latest` 各跑一次 `run_all.sh`，避免「只在某一平台通過」的問題。目前本機 macOS 的總計是 **254 PASS / 0 FAIL**。腳本依序執行：
 
 | 測試 | 內容 | 結果 |
 |---|---|---|
